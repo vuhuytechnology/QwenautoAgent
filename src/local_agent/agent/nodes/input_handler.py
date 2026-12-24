@@ -1,4 +1,4 @@
-"""Node 1: Input Handler - validates input, assigns IDs, checks emergency stop."""
+"""Node 1: Input Handler - validates input, classifies intent, assigns IDs, checks emergency stop."""
 
 from __future__ import annotations
 
@@ -7,8 +7,9 @@ from typing import Any
 
 from langgraph.types import Overwrite
 
+from local_agent.agent.requirements import classify_request_intent, resolve_contextual_references
 from local_agent.agent.state import AgentState
-from local_agent.schemas.models import ApprovalStatus, TaskStatus
+from local_agent.schemas.models import ApprovalStatus, TaskStatus, ToolCategory
 
 
 def make_input_handler_node(deps: Any) -> Any:
@@ -16,6 +17,7 @@ def make_input_handler_node(deps: Any) -> Any:
         session_id = state.get("session_id") or f"sess_{uuid.uuid4().hex[:10]}"
         task_id = state.get("task_id") or f"task_{uuid.uuid4().hex[:10]}"
         user_input = (state.get("user_input") or "").strip()
+        prior_messages = list(state.get("messages") or [])
 
         # A checkpoint holds the conversation across turns. Execution state belongs
         # to one task, including on early exits for empty input or emergency stop.
@@ -33,6 +35,8 @@ def make_input_handler_node(deps: Any) -> Any:
             "iteration_count": 0,
             "retry_count": 0,
             "approval_status": ApprovalStatus.NOT_REQUIRED.value,
+            "request_intent": "chat",
+            "contextual_targets": {"apps": [], "files": []},
             "active_categories": [],
             "context_budget": {},
             "permission_decision": None,
@@ -71,11 +75,37 @@ def make_input_handler_node(deps: Any) -> Any:
                 "final_response": msg,
             }
 
+        aliases = {app.alias for app in deps.config.security.allowed_applications}
+        request_intent = classify_request_intent(user_input, allowed_app_aliases=aliases)
+        ctx_refs = resolve_contextual_references(
+            user_input, prior_messages, allowed_app_aliases=aliases
+        )
+        contextual_targets = {
+            "apps": list(ctx_refs.get("apps") or []),
+            "files": list(ctx_refs.get("files") or []),
+        }
         all_tools = deps.tool_registry.list_tools()
-        categories = [
-            c.value
-            for c in deps.context_manager.classify_categories(user_input, all_tools=all_tools)
-        ]
+        if ctx_refs.get("status_query") and contextual_targets["apps"]:
+            request_intent = "status_query"
+            categories = [ToolCategory.DESKTOP.value]
+        elif request_intent in {"guidance", "prohibition", "chat"}:
+            categories = [ToolCategory.GENERAL.value]
+        elif request_intent == "status_query":
+            categories = [ToolCategory.DESKTOP.value]
+        else:
+            categories = [
+                c.value
+                for c in deps.context_manager.classify_categories(user_input, all_tools=all_tools)
+            ]
+            inferred_cats = list(ctx_refs.get("inferred_categories") or [])
+            if inferred_cats:
+                merged = [c for c in categories if c != ToolCategory.GENERAL.value]
+                for ic in inferred_cats:
+                    if ic not in merged:
+                        merged.append(ic)
+                if merged:
+                    categories = merged
+
         if deps.history_store is not None:
             deps.history_store.upsert_task(
                 task_id=task_id,
@@ -90,7 +120,7 @@ def make_input_handler_node(deps: Any) -> Any:
             task_id=task_id,
             node="input_handler",
             status="OK",
-            details=f"categories={categories}",
+            details=f"intent={request_intent} categories={categories} ctx={contextual_targets}",
         )
 
         return {
@@ -98,6 +128,8 @@ def make_input_handler_node(deps: Any) -> Any:
             "session_id": session_id,
             "task_id": task_id,
             "user_input": user_input,
+            "request_intent": request_intent,
+            "contextual_targets": contextual_targets,
             "active_categories": categories,
             "task_status": TaskStatus.PLANNING.value,
         }

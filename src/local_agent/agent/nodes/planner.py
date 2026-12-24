@@ -10,6 +10,7 @@ from local_agent.agent.conditionals import (
     parse_conditional_desktop_plan,
     parse_missing_app_plan,
 )
+from local_agent.agent.requirements import classify_request_intent, extract_verifiable_steps
 from local_agent.agent.state import AgentState
 from local_agent.schemas.models import PlanStep, TaskStatus, ToolCategory
 
@@ -46,7 +47,53 @@ def _desktop_sequence(text: str, aliases: set[str]) -> list[dict[str, Any]] | No
     return steps if len(steps) > 1 else None
 
 
-def _deterministic_plan(user_input: str, categories: list[str]) -> list[dict[str, Any]]:
+def _deterministic_plan(
+    user_input: str,
+    categories: list[str],
+    *,
+    allowed_app_aliases: set[str] | None = None,
+    request_intent: str | None = None,
+    contextual_targets: dict[str, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    verifiable = extract_verifiable_steps(
+        user_input,
+        categories,
+        allowed_app_aliases=allowed_app_aliases,
+        request_intent=request_intent,
+        contextual_targets=contextual_targets,
+    )
+    if verifiable:
+        covered = {str(s.get("category", "")).lower() for s in verifiable}
+        has_mcp = ToolCategory.MCP.value in categories
+        has_explicit_fs_noun = bool(
+            re.search(
+                r"(?i)\b(?:file|files|folder|directory|dir|workspace|report|markdown|summary|tệp|thư\s+mục|báo\s+cáo)\b|\.(?!com\b|org\b|net\b|io\b|dev\b|gov\b|edu\b)[A-Za-z][A-Za-z0-9]{0,11}\b",
+                user_input,
+            )
+        )
+        for cat in categories:
+            if cat == ToolCategory.GENERAL.value or cat.lower() in covered:
+                continue
+            # Avoid turning 'Create issue in owner/repo' into a mandatory filesystem step when MCP owns the verb
+            if cat == ToolCategory.FILESYSTEM.value and has_mcp and not has_explicit_fs_noun:
+                continue
+            try:
+                cat_enum = ToolCategory(cat.lower())
+            except ValueError:
+                continue
+            verifiable.append(
+                dict(
+                    PlanStep(
+                        step_id=len(verifiable) + 1,
+                        description=f"Complete requested {cat_enum.value} action.",
+                        category=cat_enum,
+                        success_criteria=f"A {cat_enum.value} tool returned SUCCESS.",
+                    ).model_dump(mode="json"),
+                    verification={"type": "category_action", "category": cat_enum.value},
+                )
+            )
+            covered.add(cat.lower())
+        return verifiable
     steps: list[PlanStep] = []
     if ToolCategory.MCP.value in categories:
         steps.append(
@@ -146,6 +193,62 @@ def make_planner_node(deps: Any) -> Any:
             return {"task_status": TaskStatus.RUNNING.value, "needs_replan": False}
 
         aliases = {app.alias for app in deps.config.security.allowed_applications}
+        contextual_targets = state.get("contextual_targets") or {"apps": [], "files": []}
+        request_intent = state.get("request_intent") or classify_request_intent(
+            user_input, allowed_app_aliases=aliases
+        )
+
+        # Guidance / prohibition requests must never plan tool executions or desktop sequences
+        if request_intent in {"guidance", "prohibition"}:
+            plan = [
+                dict(
+                    PlanStep(
+                        step_id=1,
+                        description=f"Answer directly without invoking tools: {user_input[:160]}",
+                        category=ToolCategory.GENERAL,
+                        success_criteria="Clear textual response provided without executing actions.",
+                    ).model_dump(mode="json"),
+                    status="in_progress",
+                )
+            ]
+            deps.audit_logger.log_event(
+                session_id=state.get("session_id", ""),
+                task_id=state.get("task_id", ""),
+                node="planner",
+                status="OK",
+                details=f"intent={request_intent} steps=1 tool_free=True",
+            )
+            return {
+                "task_plan": plan,
+                "current_step": 0,
+                "task_status": TaskStatus.RUNNING.value,
+                "needs_replan": False,
+            }
+
+        if request_intent == "status_query":
+            plan = _deterministic_plan(
+                user_input,
+                [ToolCategory.DESKTOP.value],
+                allowed_app_aliases=aliases,
+                request_intent="status_query",
+                contextual_targets=contextual_targets,
+            )
+            if plan:
+                plan[0]["status"] = "in_progress"
+            deps.audit_logger.log_event(
+                session_id=state.get("session_id", ""),
+                task_id=state.get("task_id", ""),
+                node="planner",
+                status="OK",
+                details=f"intent=status_query steps={len(plan)}",
+            )
+            return {
+                "task_plan": plan,
+                "current_step": 0,
+                "task_status": TaskStatus.RUNNING.value,
+                "needs_replan": False,
+            }
+
         plan = _desktop_sequence(user_input, aliases)
         if plan is None:
             plan = parse_conditional_desktop_plan(user_input, aliases)
@@ -191,7 +294,58 @@ def make_planner_node(deps: Any) -> Any:
                 )
 
         if not plan:
-            plan = _deterministic_plan(user_input, categories)
+            plan = _deterministic_plan(
+                user_input,
+                categories,
+                allowed_app_aliases=aliases,
+                request_intent=request_intent,
+                contextual_targets=contextual_targets,
+            )
+        elif not any(s.get("application_tool") for s in plan):
+            # Attach deterministic verifiable requirements (preserving multiplicity and depends_on)
+            from collections import Counter
+
+            extracted = extract_verifiable_steps(
+                user_input,
+                categories,
+                allowed_app_aliases=aliases,
+                request_intent=request_intent,
+                contextual_targets=contextual_targets,
+            )
+            existing_counts = Counter(
+                (
+                    (s.get("verification") or {}).get("type"),
+                    str(
+                        (s.get("verification") or {}).get("path")
+                        or (s.get("verification") or {}).get("action")
+                        or (s.get("verification") or {}).get("app_name")
+                        or ""
+                    ).casefold(),
+                )
+                for s in plan
+                if s.get("verification")
+            )
+            needed_counts: Counter[tuple[Any, str]] = Counter()
+            id_map: dict[int, int] = {}
+            for req_step in extracted:
+                ver = req_step.get("verification") or {}
+                sig = (
+                    ver.get("type"),
+                    str(ver.get("path") or ver.get("action") or ver.get("app_name") or "").casefold(),
+                )
+                needed_counts[sig] += 1
+                if needed_counts[sig] > existing_counts[sig]:
+                    old_id = int(req_step.get("step_id", 0))
+                    new_id = len(plan) + 1
+                    clone = dict(req_step)
+                    clone["step_id"] = new_id
+                    clone["depends_on"] = [
+                        id_map[d] for d in (req_step.get("depends_on") or []) if d in id_map
+                    ]
+                    if old_id:
+                        id_map[old_id] = new_id
+                    plan.append(clone)
+                    existing_counts[sig] += 1
 
         # Mark first step in_progress
         plan[0]["status"] = "in_progress"

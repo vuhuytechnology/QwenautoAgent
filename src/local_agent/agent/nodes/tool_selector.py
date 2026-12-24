@@ -7,6 +7,11 @@ import json
 import uuid
 from typing import Any
 
+from local_agent.agent.requirements import (
+    format_step_status_report,
+    mark_unsatisfied_failed,
+    reconcile_plan_steps,
+)
 from local_agent.agent.state import AgentState
 from local_agent.schemas.models import (
     ErrorRecord,
@@ -41,6 +46,18 @@ def make_tool_selector_node(deps: Any) -> Any:
                 f"Stopped after reaching the maximum iteration budget "
                 f"({deps.config.agent.max_iterations})."
             )
+            plan_update: dict[str, Any] = {}
+            existing_plan = state.get("task_plan") or []
+            if any(s.get("verification") for s in existing_plan):
+                reconciled, unsat, _ = reconcile_plan_steps(
+                    existing_plan, state.get("tool_results") or [], deps.config.workspace_dir
+                )
+                if unsat:
+                    failed_plan = mark_unsatisfied_failed(reconciled, unsat)
+                    msg = format_step_status_report(failed_plan, prefix=msg)
+                    plan_update["task_plan"] = failed_plan
+                else:
+                    plan_update["task_plan"] = reconciled
             deps.audit_logger.log_event(
                 session_id=session_id,
                 task_id=task_id,
@@ -49,6 +66,7 @@ def make_tool_selector_node(deps: Any) -> Any:
                 details=msg,
             )
             return {
+                **plan_update,
                 "task_status": TaskStatus.LIMIT_REACHED.value,
                 "pending_tool_call": None,
                 "final_response": msg,
@@ -65,10 +83,18 @@ def make_tool_selector_node(deps: Any) -> Any:
         # Include compact plan cue as transient context
         messages = list(state.get("messages") or [])
         plan = state.get("task_plan") or []
+        request_intent = state.get("request_intent") or "action"
+        step_idx = 0
         if plan:
             step_idx = min(state.get("current_step", 0), len(plan) - 1)
             plan_lines = "\n".join(
-                f"{s.get('step_id')}. [{s.get('status')}] {s.get('description')}"
+                f"{s.get('step_id')}. [{s.get('status')}"
+                + (
+                    f", after {', '.join('#' + str(d) for d in s['depends_on'])}"
+                    if s.get("depends_on")
+                    else ""
+                )
+                + f"] {s.get('description')}"
                 + (f" ({s.get('skip_reason')})" if s.get("status") == "skipped" and s.get("skip_reason") else "")
                 for s in plan[:12]
             )
@@ -76,7 +102,11 @@ def make_tool_selector_node(deps: Any) -> Any:
 
         try:
             step = plan[step_idx] if plan else {}
-            if step.get("application_tool") and step["status"] == "in_progress":
+            if (
+                request_intent not in {"guidance", "prohibition"}
+                and step.get("application_tool")
+                and step["status"] == "in_progress"
+            ):
                 step_args = dict(step.get("tool_args") or {})
                 step_args.setdefault("app_name", step["app_name"])
                 response = ModelResponse(tool_calls=[NormalizedToolCall(

@@ -134,7 +134,33 @@ def make_tool_executor_node(deps: Any) -> Any:
             if idem_key:
                 update["executed_idempotency_keys"] = [idem_key]
         else:
-            recoverable = result.status != ToolStatus.DENIED and result.error_category != "permission_denied"
+            non_recoverable_categories = {
+                "permission_denied",
+                "timeout_indeterminate",
+                "process_inspection_error",
+                "tests_failed",
+                "test_runner_error",
+                "no_tests_collected",
+                "git_command_failed",
+                "command_failed",
+            }
+            is_non_idempotent_timeout = (
+                result.status == ToolStatus.TIMEOUT
+                and tool is not None
+                and not tool.idempotent
+            )
+            recoverable = (
+                result.status != ToolStatus.DENIED
+                and (result.error_category or "") not in non_recoverable_categories
+                and not is_non_idempotent_timeout
+            )
+            # Block duplicate retries of timed-out non-idempotent actions whose side effect may still finish
+            if is_non_idempotent_timeout and idem_key:
+                update["executed_idempotency_keys"] = [idem_key]
+                if deps.history_store is not None:
+                    deps.history_store.record_idempotency_result(
+                        idem_key, task_id, tool_name, result_dict
+                    )
             err = ErrorRecord(
                 node="tool_executor",
                 tool_name=tool_name,

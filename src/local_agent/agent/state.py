@@ -77,6 +77,8 @@ class AgentState(TypedDict, total=False):
     final_response: str
 
     # Deterministic orchestration metadata
+    request_intent: str
+    contextual_targets: dict[str, list[str]]
     active_categories: list[str]
     context_budget: dict[str, Any]
     permission_decision: dict[str, Any] | None

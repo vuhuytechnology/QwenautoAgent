@@ -573,14 +573,12 @@ def evaluate_step_condition(
         else:
             actual = observed_running.get(app)
         if actual is None:
-            results.append(False)
-            notes.append(f"{app} status unknown")
-        else:
-            matched = actual is expected
-            results.append(matched)
-            actual_str = "running" if actual else "not running"
-            exp_str = "running" if expected else "not running"
-            notes.append(f"{app} is {actual_str} (expected {exp_str})")
+            return False, f"cannot evaluate condition: {app} status unknown"
+        matched = actual is expected
+        results.append(matched)
+        actual_str = "running" if actual else "not running"
+        exp_str = "running" if expected else "not running"
+        notes.append(f"{app} is {actual_str} (expected {exp_str})")
 
     raw_match = any(results) if combinator == "any" else all(results)
     final_match = (not raw_match) if negate else raw_match

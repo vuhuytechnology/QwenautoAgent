@@ -76,7 +76,11 @@ def route_after_result_validator(
         return "final_response"
 
     results = state.get("tool_results") or []
-    if results and state.get("last_error_recoverable") and results[-1].get("status") != ToolStatus.SUCCESS.value:
+    messages = state.get("messages") or []
+    last_msg_is_tool = bool(messages) and messages[-1].get("role") == "tool"
+    if results and results[-1].get("status") != ToolStatus.SUCCESS.value and (
+        state.get("last_error_recoverable") or last_msg_is_tool
+    ):
         return "error_handler"
 
     return "context_manager"

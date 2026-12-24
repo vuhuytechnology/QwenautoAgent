@@ -6,6 +6,7 @@ from typing import Any
 
 from pydantic import ValidationError as PydanticValidationError
 
+from local_agent.agent.requirements import find_unsatisfied_prerequisites_for_call
 from local_agent.agent.state import AgentState
 from local_agent.schemas.models import (
     ApprovalStatus,
@@ -132,6 +133,65 @@ def make_permission_guard_node(deps: Any) -> Any:
                         "tool_call_id": call_id,
                         "name": tool_name,
                         "content": f"ERROR (invalid arguments): {msg}",
+                    }
+                ],
+                "execution_errors": [err.model_dump(mode="json")],
+                "last_error_recoverable": True,
+            }
+
+        # Block premature disk writes before prerequisite plan steps complete (or when destination is unspecified)
+        block_code, block_reason = find_unsatisfied_prerequisites_for_call(
+            state.get("task_plan") or [],
+            state.get("tool_results") or [],
+            deps.config.workspace_dir,
+            tool_name,
+            validated_args,
+        )
+        if block_code:
+            blocked_decision = PermissionDecision(
+                decision="deny",
+                category=tool.required_permissions[0]
+                if tool.required_permissions
+                else PermissionCategory.WORKSPACE_WRITE,
+                risk_level=RiskLevel.LOW,
+                reason=block_reason,
+                rule_id=block_code,
+            )
+            err = ErrorRecord(
+                node="permission_guard",
+                tool_name=tool_name,
+                error_category=block_code,
+                message=block_reason,
+                recoverable=True,
+                retry_count=int(state.get("retry_count", 0)),
+            )
+            blocked_result = ToolExecutionResult(
+                call_id=call_id,
+                tool_name=tool_name,
+                status=ToolStatus.ERROR,
+                error_message=block_reason,
+                error_category=block_code,
+            )
+            deps.audit_logger.log_event(
+                session_id=session_id,
+                task_id=task_id,
+                node="permission_guard",
+                selected_tool=tool_name,
+                arguments=validated_args,
+                status="PREREQUISITE_BLOCKED",
+                error_category=block_code,
+                details=block_reason,
+            )
+            return {
+                "permission_decision": blocked_decision.model_dump(mode="json"),
+                "pending_tool_call": None,
+                "tool_results": [blocked_result.model_dump(mode="json")],
+                "messages": [
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": tool_name,
+                        "content": f"BLOCKED ({block_code}): {block_reason}",
                     }
                 ],
                 "execution_errors": [err.model_dump(mode="json")],

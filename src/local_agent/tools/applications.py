@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -22,7 +22,15 @@ from local_agent.schemas.models import (
 )
 from local_agent.security.permissions import PROTECTED_PROCESS_NAMES
 from local_agent.security.validators import SensitiveFileDetector, WorkspacePathValidator
-from local_agent.tools.base import BaseTool, ToolContext
+from local_agent.tools.base import BaseTool, ToolContext, run_subprocess_with_deadline
+
+
+class ProcessInspectionError(RuntimeError):
+    """Raised when running-process state cannot be determined reliably (never treated as stopped)."""
+
+    def __init__(self, message: str, *, app_name: str | None = None) -> None:
+        super().__init__(message)
+        self.app_name = app_name
 
 
 class CheckApplicationStatusInput(BaseModel):
@@ -38,7 +46,8 @@ class CheckApplicationStatusOutput(BaseModel):
 
     app_name: str
     process_names: list[str]
-    is_running: bool
+    status: Literal["running", "not_running", "unknown"] = "not_running"
+    is_running: bool | None
     pids: list[int]
     message: str
 
@@ -68,7 +77,10 @@ class OpenApplicationOutput(BaseModel):
     launched: bool
     already_running: bool = False
     verified_running: bool
+    launch_status: Literal["verified_running", "launch_requested", "already_running", "unknown"] = "verified_running"
+    launcher_pid: int | None = None
     file_path: str | None = None
+    message: str = ""
 
 
 class CloseApplicationInput(BaseModel):
@@ -100,6 +112,16 @@ class CloseApplicationOutput(BaseModel):
     message: str
 
 
+def _is_proxy_launcher(exe_path: str, spec: Any) -> bool:
+    """Return True when `exe_path` is an intermediary launcher rather than the target process image."""
+    process_names = list(getattr(spec, "process_names", None) or [])
+    if not process_names:
+        return False
+    exe_name = Path(exe_path).name.casefold()
+    target_names = {p.casefold() for p in process_names}
+    return exe_name not in target_names
+
+
 def _resolve_executable(executable: str) -> str:
     candidate = Path(os.path.expandvars(executable))
     if candidate.is_absolute():
@@ -114,20 +136,32 @@ def _resolve_executable(executable: str) -> str:
     )
 
 
-def _find_running_pids(process_names: list[str]) -> list[int]:
+def _find_running_pids(
+    process_names: list[str],
+    *,
+    timeout: float = 10.0,
+    cancel_event: Any = None,
+) -> list[int]:
     if not process_names:
         return []
     targets = {name.lower() for name in process_names}
-    completed = subprocess.run(
-        ["tasklist", "/FO", "CSV", "/NH"],
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
+    try:
+        completed = run_subprocess_with_deadline(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            timeout=timeout,
+            cancel_event=cancel_event,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ProcessInspectionError(
+            f"Process inspection timed out after {timeout:.1f}s running tasklist."
+        ) from exc
+    except OSError as exc:
+        raise ProcessInspectionError(f"Failed to execute tasklist: {exc}") from exc
     if completed.returncode != 0:
-        return []
+        detail = (completed.stderr or completed.stdout or "").strip() or f"exit={completed.returncode}"
+        raise ProcessInspectionError(
+            f"Process inspection failed (tasklist exit={completed.returncode}): {detail}"
+        )
     pids: list[int] = []
     reader = csv.reader(io.StringIO(completed.stdout or ""))
     for row in reader:
@@ -168,7 +202,14 @@ def _check_application_status(
         raise PermissionError(
             f"Application '{args.app_name}' is not in the allowlist. Allowed: {allowed}."
         )
-    pids = _find_running_pids(spec.process_names)
+    try:
+        pids = _find_running_pids(
+            spec.process_names,
+            timeout=ctx.remaining_timeout(10.0),
+            cancel_event=ctx.cancel_event,
+        )
+    except ProcessInspectionError as exc:
+        raise ProcessInspectionError(str(exc), app_name=spec.alias) from exc
     is_running = bool(pids)
     message = (
         f"Application '{spec.alias}' is running (PID(s): {pids})."
@@ -179,6 +220,7 @@ def _check_application_status(
         CheckApplicationStatusOutput(
             app_name=spec.alias,
             process_names=spec.process_names,
+            status="running" if is_running else "not_running",
             is_running=is_running,
             pids=pids,
             message=message,
@@ -214,7 +256,13 @@ def _open_application(
         argv.append(str(resolved_file))
 
     if args.only_if_not_running:
-        existing_pids = _find_running_pids(spec.process_names)
+        try:
+            existing_pids = _find_running_pids(spec.process_names)
+        except ProcessInspectionError as exc:
+            raise ProcessInspectionError(
+                f"Cannot verify whether '{spec.alias}' is running before launch: {exc}",
+                app_name=spec.alias,
+            ) from exc
         if existing_pids:
             return (
                 OpenApplicationOutput(
@@ -224,12 +272,15 @@ def _open_application(
                     launched=False,
                     already_running=True,
                     verified_running=True,
+                    launch_status="already_running",
                     file_path=rel_file,
+                    message=f"Application '{spec.alias}' is already running (PID: {existing_pids[0]}).",
                 ),
                 [],
                 False,
             )
 
+    is_proxy = _is_proxy_launcher(exe_path, spec)
     creationflags = 0
     if sys.platform == "win32":
         creationflags = (
@@ -246,29 +297,80 @@ def _open_application(
         stderr=subprocess.DEVNULL,
         creationflags=creationflags,
     )
+    launcher_pid = getattr(proc, "pid", None)
 
     matched_pids: list[int] = []
     for _ in range(15):
+        if ctx.is_cancelled():
+            break
         time.sleep(0.2)
-        matched_pids = _find_running_pids(spec.process_names)
+        try:
+            matched_pids = _find_running_pids(spec.process_names)
+        except ProcessInspectionError as exc:
+            if is_proxy or spec.process_names:
+                raise ProcessInspectionError(
+                    f"Launch request sent via '{Path(exe_path).name}' (launcher PID {launcher_pid}), "
+                    f"but target application '{spec.alias}' state is unknown because process inspection failed: {exc}",
+                    app_name=spec.alias,
+                ) from exc
+            break
         if matched_pids:
             break
 
+    if matched_pids:
+        return (
+            OpenApplicationOutput(
+                app_name=spec.alias,
+                executable=exe_path,
+                pid=matched_pids[0],
+                launched=True,
+                verified_running=True,
+                launch_status="verified_running",
+                launcher_pid=launcher_pid,
+                file_path=rel_file,
+                message=f"Application '{spec.alias}' is running (PID: {matched_pids[0]}).",
+            ),
+            [],
+            False,
+        )
+
+    if is_proxy:
+        return (
+            OpenApplicationOutput(
+                app_name=spec.alias,
+                executable=exe_path,
+                pid=None,
+                launched=True,
+                verified_running=False,
+                launch_status="launch_requested",
+                launcher_pid=launcher_pid,
+                file_path=rel_file,
+                message=(
+                    f"Launch requested via proxy launcher '{Path(exe_path).name}' "
+                    f"(launcher PID {launcher_pid}), but target process(es) {spec.process_names} "
+                    "were not observed running."
+                ),
+            ),
+            [],
+            False,
+        )
+
     proc_alive = proc.poll() is None
-    running = bool(matched_pids) or proc_alive
-    reported_pid = (
-        matched_pids[0]
-        if (not proc_alive and matched_pids)
-        else getattr(proc, "pid", None)
-    )
     return (
         OpenApplicationOutput(
             app_name=spec.alias,
             executable=exe_path,
-            pid=reported_pid,
+            pid=launcher_pid if proc_alive else None,
             launched=True,
-            verified_running=running,
+            verified_running=proc_alive,
+            launch_status="verified_running" if proc_alive else "launch_requested",
+            launcher_pid=launcher_pid,
             file_path=rel_file,
+            message=(
+                f"Application '{spec.alias}' is running (PID: {launcher_pid})."
+                if proc_alive
+                else f"Launch requested for '{spec.alias}', but process exited before verification."
+            ),
         ),
         [],
         False,
@@ -293,7 +395,13 @@ def _close_application(
             f"Closing protected application '{spec.alias}' is denied by policy."
         )
 
-    running_pids = _find_running_pids(spec.process_names)
+    try:
+        running_pids = _find_running_pids(spec.process_names)
+    except ProcessInspectionError as exc:
+        raise ProcessInspectionError(
+            f"Cannot verify running processes before closing '{spec.alias}': {exc}",
+            app_name=spec.alias,
+        ) from exc
     if args.pid is not None:
         if args.pid not in running_pids:
             raise PermissionError(
@@ -331,8 +439,16 @@ def _close_application(
     def _poll_remaining(attempts: int = 5) -> list[int]:
         rem: list[int] = []
         for _ in range(attempts):
+            if ctx.is_cancelled():
+                break
             time.sleep(0.2)
-            rem = _find_running_pids(spec.process_names)
+            try:
+                rem = _find_running_pids(spec.process_names)
+            except ProcessInspectionError as exc:
+                raise ProcessInspectionError(
+                    f"Close signal was sent to '{spec.alias}', but exit could not be verified: {exc}",
+                    app_name=spec.alias,
+                ) from exc
             still = (args.pid in rem) if args.pid is not None else bool(rem)
             if not still:
                 break

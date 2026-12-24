@@ -1,4 +1,4 @@
-"""Node 3: Context Manager - filters tools by category and compacts conversation history."""
+"""Node 3: Context Manager - filters tools by intent/category and compacts conversation history."""
 
 from __future__ import annotations
 
@@ -12,39 +12,49 @@ from local_agent.schemas.models import ToolCategory
 def make_context_manager_node(deps: Any) -> Any:
     def context_manager_node(state: AgentState) -> dict[str, Any]:
         user_input = state.get("user_input", "")
+        request_intent = state.get("request_intent") or "action"
         raw_cats = state.get("active_categories") or []
-        categories: list[ToolCategory] = []
-        for c in raw_cats:
-            with contextlib.suppress(ValueError):
-                categories.append(ToolCategory(c))
-        all_tools = deps.tool_registry.list_tools()
-        if not categories:
-            categories = deps.context_manager.classify_categories(user_input, all_tools=all_tools)
-
         plan = state.get("task_plan") or []
         step_idx = state.get("current_step", 0)
-        current_step_cat = (
-            plan[step_idx].get("category") if 0 <= step_idx < len(plan) else None
-        )
-        current_step_desc = (
-            str(plan[step_idx].get("description", "")) if 0 <= step_idx < len(plan) else ""
-        )
+        all_tools = deps.tool_registry.list_tools()
 
-        # Also inspect current step description to ensure needed tools are visible
-        if current_step_desc:
-            step_cats = deps.context_manager.classify_categories(
-                current_step_desc, all_tools=all_tools
+        if request_intent in {"guidance", "prohibition"}:
+            categories = [ToolCategory.GENERAL]
+            available_names: list[str] = []
+        else:
+            categories = []
+            for c in raw_cats:
+                with contextlib.suppress(ValueError):
+                    categories.append(ToolCategory(c))
+            if not categories:
+                categories = deps.context_manager.classify_categories(
+                    user_input, all_tools=all_tools
+                )
+
+            current_step_cat = (
+                plan[step_idx].get("category") if 0 <= step_idx < len(plan) else None
             )
-            for sc in step_cats:
-                if sc not in categories:
-                    categories.append(sc)
+            current_step_desc = (
+                str(plan[step_idx].get("description", "")) if 0 <= step_idx < len(plan) else ""
+            )
 
-        available_names = deps.context_manager.select_tool_names(
-            all_tools,
-            categories,
-            current_step_category=current_step_cat,
-            query_text=f"{user_input}\n{current_step_desc}",
-        )
+            # Also inspect current step description to ensure needed tools are visible
+            if current_step_desc and request_intent == "action":
+                step_cats = deps.context_manager.classify_categories(
+                    current_step_desc, all_tools=all_tools
+                )
+                for sc in step_cats:
+                    if sc not in categories:
+                        categories.append(sc)
+
+            available_names = deps.context_manager.select_tool_names(
+                all_tools,
+                categories,
+                current_step_category=current_step_cat,
+                query_text=f"{user_input}\n{current_step_desc}",
+                read_only_only=(request_intent == "status_query"),
+            )
+
         tool_schemas = deps.tool_registry.to_tool_schemas(names=available_names)
 
         compacted_msgs, budget = deps.context_manager.compact_messages(
@@ -71,7 +81,8 @@ def make_context_manager_node(deps: Any) -> Any:
             node="context_manager",
             status="OK",
             details=(
-                f"tools={len(available_names)} tokens={budget['tokens_after']}/{budget['context_window']} "
+                f"intent={request_intent} tools={len(available_names)} "
+                f"tokens={budget['tokens_after']}/{budget['context_window']} "
                 f"compacted={budget['compacted']}"
             ),
         )

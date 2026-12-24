@@ -10,14 +10,14 @@ from typing import Any
 from local_agent.config import AgentConfig, ModelConfig
 from local_agent.context.summarizer import ContextSummarizer
 from local_agent.memory.storage import ArtifactStore
-from local_agent.schemas.models import ToolCategory, ToolExecutionResult
+from local_agent.schemas.models import PermissionCategory, ToolCategory, ToolExecutionResult
 from local_agent.security.validators import PromptInjectionGuard
 
 _BROWSER_KEYWORD_RE = re.compile(
     r"(?i)(https?://|www\.|\b(web|webpage|website|page|url|browser|browse|navigate|click|screenshot|scrape|example\.com|online|link|form)\b)"
 )
 _FILESYSTEM_KEYWORD_RE = re.compile(
-    r"(?i)(\b(file|files|folder|directory|dir|read|write|create|save|report|search|list|info|workspace|note|notes|markdown|txt|json|csv|summary|document|lưu|ghi|tạo|đọc|tìm|tệp|thư\s+mục|báo\s+cáo)\b|\b[\w-]+\.(md|txt|json|csv|yaml|yml|log)\b)"
+    r"(?i)(\b(file|files|folder|directory|dir|read|write|create|save|report|search|list|info|workspace|note|notes|markdown|txt|json|csv|summary|document|overwrite|changelog|readme|lưu|ghi|tạo|đọc|tìm|tệp|thư\s+mục|báo\s+cáo|ghi\s+đè)\b|\b[\w-]+\.(?!com\b|org\b|net\b|io\b|dev\b|gov\b|edu\b)[A-Za-z][A-Za-z0-9]{0,11}\b)"
 )
 _TERMINAL_KEYWORD_RE = re.compile(
     r"(?i)(python version|git status|pytest|run test|dependencies|pip list|installed packages|workspace tree|\bterminal\b|\bcommand\b)"
@@ -274,7 +274,7 @@ class ContextManager:
         if _TERMINAL_KEYWORD_RE.search(positive_text):
             categories.append(ToolCategory.TERMINAL)
         app_actions = re.findall(
-            r"(?i)\b(?:open|launch|start|close|quit|kill|check|download|install|mở|bật|tắt|đóng|kiểm\s+tra|tải|cài(?:\s+đặt)?)\s+(?:(?:the|lại|trạng\s+thái|ứng\s+dụng|app|phần\s+mềm|bản\s+chính\s+thức(?:\s+của)?)\s+)*([\w.+-]+)",
+            r"(?i)\b(?:open|launch|start|close|quit|kill|stop|shut\s+down|shutdown|check|download|install|mở|bật|tắt|đóng|kiểm\s+tra|tải|cài(?:\s+đặt)?)\s+(?:(?:the|lại|trạng\s+thái|ứng\s+dụng|app|phần\s+mềm|bản\s+chính\s+thức(?:\s+của)?)\s+)*([\w.+-]+)",
             positive_text,
         )
         desktop_keywords: set[str] = set()
@@ -307,6 +307,7 @@ class ContextManager:
         *,
         query_text: str = "",
         max_mcp_tools: int = 6,
+        read_only_only: bool = False,
     ) -> list[str]:
         """Filter registry tools to only the compact subset needed for the active step."""
         active = set(categories)
@@ -320,12 +321,20 @@ class ContextManager:
             except ValueError:
                 pass
 
+        def _allowed(tool: Any) -> bool:
+            if not read_only_only:
+                return True
+            perms = list(getattr(tool, "required_permissions", None) or [])
+            return bool(perms) and all(p == PermissionCategory.READ_ONLY for p in perms)
+
         selected: list[str] = [
-            t.name for t in all_tools if t.category != ToolCategory.MCP and t.category in active
+            t.name
+            for t in all_tools
+            if t.category != ToolCategory.MCP and t.category in active and _allowed(t)
         ]
 
         if ToolCategory.MCP in active:
-            mcp_tools = [t for t in all_tools if t.category == ToolCategory.MCP]
+            mcp_tools = [t for t in all_tools if t.category == ToolCategory.MCP and _allowed(t)]
             scored = [
                 (score_tool_relevance(t, query_text), t.name)
                 for t in mcp_tools

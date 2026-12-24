@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.metadata
-import subprocess
 import sys
 from enum import StrEnum
 from pathlib import Path
@@ -17,7 +16,16 @@ from local_agent.schemas.models import (
     RiskLevel,
     ToolCategory,
 )
-from local_agent.tools.base import BaseTool, ToolContext
+from local_agent.tools.base import BaseTool, ToolContext, run_subprocess_with_deadline
+
+
+class RestrictedCommandFailedError(RuntimeError):
+    """Raised when an allowlisted command completes with a non-zero exit code."""
+
+    def __init__(self, message: str, *, error_category: str, data: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.error_category = error_category
+        self.data = data
 
 
 class RestrictedCommandAction(StrEnum):
@@ -47,6 +55,7 @@ class RestrictedCommandOutput(BaseModel):
     stdout: str
     stderr: str
     cwd: str
+    outcome: str = "ok"
 
 
 def _build_command(action: RestrictedCommandAction, ctx: ToolContext) -> tuple[list[str], Path]:
@@ -119,23 +128,53 @@ def _run_restricted_command(
         )
 
     argv, cwd = _build_command(args.action, ctx)
-    completed = subprocess.run(
+    completed = run_subprocess_with_deadline(
         argv,
-        cwd=str(cwd),
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=ctx.config.agent.default_tool_timeout,
-        check=False,
+        cwd=cwd,
+        timeout=ctx.remaining_timeout(ctx.config.agent.default_tool_timeout),
+        cancel_event=ctx.cancel_event,
     )
+    stdout = (completed.stdout or "")[:max_chars]
+    stderr = (completed.stderr or "")[:max_chars]
+    if completed.returncode != 0:
+        rc = int(completed.returncode)
+        snippet = (stderr.strip() or stdout.strip() or "no output")[:400]
+        if args.action == RestrictedCommandAction.RUN_TESTS:
+            if rc == 1:
+                err_cat, outcome = "tests_failed", "tests_failed"
+                msg = f"Pytest executed but test(s) failed (exit_code={rc}): {snippet}"
+            elif rc == 5:
+                err_cat, outcome = "no_tests_collected", "no_tests_collected"
+                msg = f"Pytest collected no tests (exit_code={rc}): {snippet}"
+            else:
+                err_cat, outcome = "test_runner_error", "runner_error"
+                msg = f"Test runner failed (exit_code={rc}): {snippet}"
+        elif args.action == RestrictedCommandAction.GIT_STATUS:
+            err_cat, outcome = "git_command_failed", "failed"
+            msg = f"git_status failed (exit_code={rc}): {snippet}"
+        else:
+            err_cat, outcome = "command_failed", "failed"
+            msg = f"Command '{args.action.value}' failed (exit_code={rc}): {snippet}"
+        payload = RestrictedCommandOutput(
+            action=args.action.value,
+            command_argv=argv,
+            exit_code=rc,
+            stdout=stdout,
+            stderr=stderr,
+            cwd=str(cwd),
+            outcome=outcome,
+        ).model_dump(mode="json")
+        raise RestrictedCommandFailedError(msg, error_category=err_cat, data=payload)
+
     return (
         RestrictedCommandOutput(
             action=args.action.value,
             command_argv=argv,
             exit_code=completed.returncode,
-            stdout=(completed.stdout or "")[:max_chars],
-            stderr=(completed.stderr or "")[:max_chars],
+            stdout=stdout,
+            stderr=stderr,
             cwd=str(cwd),
+            outcome="ok",
         ),
         [],
         False,

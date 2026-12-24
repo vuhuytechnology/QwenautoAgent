@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from local_agent.agent.conditionals import (
     evaluate_step_condition,
     extract_observed_app_states,
+)
+from local_agent.agent.requirements import (
+    format_step_status_report,
+    mark_unsatisfied_failed,
+    reconcile_plan_steps,
 )
 from local_agent.agent.state import AgentState
 from local_agent.context.manager import strip_negated_phrases
@@ -41,6 +47,58 @@ _ACTION_VERBS = (
     "lấy",
     "xem",
 )
+
+
+_HONEST_REFUSAL_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:no|don't\s+have|do\s+not\s+have|lack|missing|without)\s+(?:a\s+|any\s+|the\s+)?tools?\b"
+    r"|\b(?:cannot|can't|unable\s+to)\s+(?:open|close|shut\s+down|quit|kill|read|write|save|create|run|check|access|perform)\b"
+    r"|\bkhông\s+có\s+(?:công\s+cụ|tool|quyền)\b"
+    r"|\bkhông\s+thể\s+(?:mở|đóng|tắt|đọc|ghi|lưu|tạo|chạy|kiểm\s+tra|thực\s+hiện)\b"
+    r")"
+)
+_ALREADY_CLOSED_MENTION_RE = re.compile(
+    r"(?i)(?:already\s+closed|not\s+(?:currently\s+)?running|was\s+not\s+running|đã\s+đóng|không\s+(?:đang\s+)?chạy|chưa\s+chạy|chưa\s+mở)"
+)
+
+
+def _step_has_available_tool(step: dict[str, Any], available_tools: set[str]) -> bool:
+    ver = step.get("verification") or {}
+    vtype = ver.get("type")
+    if vtype == "app_close":
+        return bool(available_tools & {"close_application", "check_application_status"})
+    if vtype == "app_open":
+        return "open_application" in available_tools
+    if vtype == "app_check":
+        return "check_application_status" in available_tools
+    if vtype in {"file_read", "file_read_any"}:
+        return "read_file" in available_tools
+    if vtype == "file_write":
+        return "create_file" in available_tools
+    if vtype == "terminal_cmd":
+        return "run_restricted_command" in available_tools
+    return True
+
+
+def _already_closed_note(plan: list[dict[str, Any]], results: list[dict[str, Any]]) -> str:
+    notes: list[str] = []
+    for step in plan:
+        ver = step.get("verification") or {}
+        if ver.get("type") != "app_close":
+            continue
+        m_idx = step.get("matched_result_index")
+        if not isinstance(m_idx, int) or not (0 <= m_idx < len(results)):
+            continue
+        res = results[m_idx]
+        data = res.get("data") or {}
+        app_name = str(data.get("app_name") or ver.get("app_name") or "app")
+        if (res.get("tool_name") == "close_application" and data.get("was_running") is False) or (
+            res.get("tool_name") == "check_application_status" and data.get("is_running") is False
+        ):
+            notes.append(
+                f"Note: '{app_name}' was already closed (not currently running; no process was terminated)."
+            )
+    return " ".join(notes)
 
 
 def _requires_tool_action(user_input: str) -> bool:
@@ -200,9 +258,17 @@ def make_result_validator_node(deps: Any) -> Any:
                             "task_status": TaskStatus.FAILED.value,
                             "final_response": msg,
                         }
-                plan, next_idx = _advance_plan(
-                    plan, str(last_res.get("tool_name", "")), tool_results=results
-                )
+                    plan, next_idx = _advance_plan(
+                        plan, str(last_res.get("tool_name", "")), tool_results=results
+                    )
+                elif any(s.get("verification") for s in plan):
+                    plan, _unsat, next_idx = reconcile_plan_steps(
+                        plan, results, deps.config.workspace_dir
+                    )
+                else:
+                    plan, next_idx = _advance_plan(
+                        plan, str(last_res.get("tool_name", "")), tool_results=results
+                    )
                 deps.audit_logger.log_event(
                     session_id=session_id,
                     task_id=task_id,
@@ -233,15 +299,37 @@ def make_result_validator_node(deps: Any) -> Any:
                     "final_response": msg,
                 }
 
+            # Preserve non-recoverable flags set by tool_executor (e.g. indeterminate timeout,
+            # process inspection error, semantic non-zero terminal exit code)
             return {
                 "task_status": TaskStatus.RUNNING.value,
-                "last_error_recoverable": True,
+                "last_error_recoverable": bool(state.get("last_error_recoverable", True)),
             }
 
         # Case B: Model emitted a final text answer (no tool call)
+        request_intent = state.get("request_intent") or "action"
+        last_assistant = (state.get("last_assistant_content") or "").strip()
         successful_tools = [r for r in results if r.get("status") == ToolStatus.SUCCESS.value]
         execution_errors = state.get("execution_errors") or []
         rejections = int(state.get("anti_hallucination_rejections", 0))
+
+        # Guidance / prohibition requests complete directly with zero tool nudges
+        if request_intent in {"guidance", "prohibition"}:
+            plan = [
+                dict(s, status="skipped" if s.get("status") == "skipped" else "completed")
+                for s in (state.get("task_plan") or [])
+            ]
+            deps.audit_logger.log_event(
+                session_id=session_id,
+                task_id=task_id,
+                node="result_validator",
+                status="TASK_COMPLETED",
+                details=f"intent={request_intent} tool_free=True",
+            )
+            return {
+                "task_plan": plan,
+                "task_status": TaskStatus.COMPLETED.value,
+            }
 
         # Never allow a model message (e.g. claiming "0 items") to mask an unrecovered tool error
         if not successful_tools and execution_errors:
@@ -249,12 +337,165 @@ def make_result_validator_node(deps: Any) -> Any:
             tool_label = last_err.get("tool_name") or "tool"
             err_cat = last_err.get("error_category") or "error"
             err_msg = last_err.get("message") or "Unknown error"
+            plan_update: dict[str, Any] = {}
+            current_plan = state.get("task_plan") or []
+            if any(s.get("verification") for s in current_plan):
+                reconciled, unsat, _ = reconcile_plan_steps(
+                    current_plan, results, deps.config.workspace_dir
+                )
+                if unsat:
+                    plan_update["task_plan"] = mark_unsatisfied_failed(reconciled, unsat)
             return {
+                **plan_update,
                 "task_status": TaskStatus.FAILED.value,
                 "final_response": f"Task failed because `{tool_label}` returned an error ({err_cat}): {err_msg}",
             }
 
-        # Anti-hallucination guard: if task clearly requires tools and NONE succeeded yet,
+        # Check concrete verifiable steps derived from the user's request (no blind COMPLETED!)
+        current_plan = state.get("task_plan") or []
+        has_verifiable_steps = any(s.get("verification") for s in current_plan)
+        if has_verifiable_steps:
+            reconciled_plan, unsatisfied, active_idx = reconcile_plan_steps(
+                current_plan, results, deps.config.workspace_dir
+            )
+            if unsatisfied:
+                missing_details = "; ".join(
+                    f"#{s.get('step_id')} {s.get('description')} ({reason})"
+                    for _, s, reason in unsatisfied
+                )
+                # 1. Unresolved write destination: keep step pending/unresolved & ask user where to save
+                if all(
+                    (s.get("verification") or {}).get("type") == "file_write_unresolved"
+                    for _, s, _ in unsatisfied
+                ):
+                    for idx, _, reason in unsatisfied:
+                        reconciled_plan[idx]["status"] = "pending"
+                        reconciled_plan[idx]["unresolved"] = True
+                        reconciled_plan[idx]["failure_reason"] = reason
+                    ask_line = (
+                        last_assistant
+                        if "?" in last_assistant
+                        else "Where would you like me to save the output file? (Bạn muốn lưu kết quả vào file nào?)"
+                    )
+                    msg = format_step_status_report(reconciled_plan, prefix=ask_line)
+                    deps.audit_logger.log_event(
+                        session_id=session_id,
+                        task_id=task_id,
+                        node="result_validator",
+                        status="NEEDS_DESTINATION",
+                        details=missing_details,
+                    )
+                    return {
+                        "task_plan": reconciled_plan,
+                        "current_step": active_idx,
+                        "task_status": TaskStatus.FAILED.value,
+                        "final_response": msg,
+                    }
+
+                # 2. Honest refusal or missing required tool: never nudge infinitely, never mark COMPLETED
+                avail_set = set(state.get("available_tools") or [])
+                is_honest_refusal = (
+                    not successful_tools and bool(_HONEST_REFUSAL_RE.search(last_assistant))
+                )
+                missing_tool = any(
+                    not _step_has_available_tool(s, avail_set) for _, s, _ in unsatisfied
+                )
+                if is_honest_refusal or (missing_tool and not successful_tools):
+                    failed_plan = mark_unsatisfied_failed(reconciled_plan, unsatisfied)
+                    final_msg = (
+                        last_assistant
+                        if is_honest_refusal and last_assistant
+                        else format_step_status_report(
+                            failed_plan,
+                            prefix=f"Required tool is unavailable — cannot complete: {missing_details}.",
+                        )
+                    )
+                    deps.audit_logger.log_event(
+                        session_id=session_id,
+                        task_id=task_id,
+                        node="result_validator",
+                        status="TASK_UNAVAILABLE_OR_REFUSED",
+                        details=missing_details,
+                    )
+                    return {
+                        "task_plan": failed_plan,
+                        "current_step": active_idx,
+                        "task_status": TaskStatus.FAILED.value,
+                        "final_response": final_msg,
+                    }
+
+                if rejections < 2 and int(state.get("iteration_count", 0)) < deps.config.agent.max_iterations:
+                    deps.audit_logger.log_event(
+                        session_id=session_id,
+                        task_id=task_id,
+                        node="result_validator",
+                        status="REJECT_INCOMPLETE_TASK",
+                        details=missing_details,
+                    )
+                    return {
+                        "task_plan": reconciled_plan,
+                        "current_step": active_idx,
+                        "task_status": TaskStatus.RUNNING.value,
+                        "anti_hallucination_rejections": rejections + 1,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": (
+                                    "The task is not yet complete. Missing required step(s): "
+                                    f"{missing_details}. Do not report completion yet; call the needed tool(s) now."
+                                ),
+                            }
+                        ],
+                    }
+
+                failed_plan = mark_unsatisfied_failed(reconciled_plan, unsatisfied)
+                end_status = (
+                    TaskStatus.LIMIT_REACHED.value
+                    if int(state.get("iteration_count", 0)) >= deps.config.agent.max_iterations
+                    else TaskStatus.FAILED.value
+                )
+                msg = format_step_status_report(
+                    failed_plan,
+                    prefix=f"Task incomplete — required outcome(s) not verified: {missing_details}.",
+                )
+                deps.audit_logger.log_event(
+                    session_id=session_id,
+                    task_id=task_id,
+                    node="result_validator",
+                    status="TASK_INCOMPLETE",
+                    details=msg,
+                )
+                return {
+                    "task_plan": failed_plan,
+                    "current_step": active_idx,
+                    "task_status": end_status,
+                    "final_response": msg,
+                }
+
+            # Every verifiable step succeeded — mark any non-skipped step completed
+            final_plan = [
+                dict(s, status="skipped" if s.get("status") == "skipped" else "completed")
+                for s in reconciled_plan
+            ]
+            update_ok: dict[str, Any] = {
+                "task_plan": final_plan,
+                "task_status": TaskStatus.COMPLETED.value,
+            }
+            closed_note = _already_closed_note(final_plan, results)
+            if closed_note and not _ALREADY_CLOSED_MENTION_RE.search(last_assistant):
+                update_ok["final_response"] = (
+                    f"{last_assistant}\n{closed_note}" if last_assistant else closed_note
+                )
+            deps.audit_logger.log_event(
+                session_id=session_id,
+                task_id=task_id,
+                node="result_validator",
+                status="TASK_COMPLETED",
+                details=f"verified_tools={len(successful_tools)} verifiable_steps=all_ok",
+            )
+            return update_ok
+
+        # Anti-hallucination guard for non-verifiable action requests: if NONE succeeded yet,
         # reject once and nudge the model to invoke an actual tool.
         prior_user_msgs = [m for m in messages if m.get("role") == "user"]
         is_followup_question = len(prior_user_msgs) > 1 and user_input.strip().endswith("?")

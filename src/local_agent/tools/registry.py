@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import concurrent.futures
+import dataclasses
 import subprocess
+import threading
 import time
 from typing import Any
 
@@ -17,6 +18,10 @@ from local_agent.schemas.models import (
 from local_agent.security.validators import SecretRedactor
 from local_agent.security.validators import ValidationError as SecurityValidationError
 from local_agent.tools.base import BaseTool, ToolContext
+from local_agent.tools.isolation import (
+    IsolatedProcessTimeoutError,
+    run_in_isolated_process,
+)
 
 
 class ToolRegistry:
@@ -89,14 +94,81 @@ class ToolRegistry:
                 duration_ms=(time.perf_counter() - start) * 1000.0,
             )
 
+        exec_ctx = dataclasses.replace(
+            ctx,
+            timeout_seconds=tool.timeout_seconds,
+            deadline_monotonic=time.monotonic() + float(tool.timeout_seconds),
+            cancel_event=threading.Event(),
+        )
+        worker_thread: threading.Thread | None = None
         try:
             # Browser tools manage their own single-threaded Playwright executor with timeout
             if tool.category == ToolCategory.BROWSER:
-                output_model, artifacts, untrusted = tool.handler(validated_args, ctx)
+                output_model, artifacts, untrusted = tool.handler(validated_args, exec_ctx)
+            elif tool.execution_mode == "process":
+                output_model, artifacts, untrusted = run_in_isolated_process(
+                    tool.handler,
+                    validated_args,
+                    exec_ctx,
+                    timeout_seconds=float(tool.timeout_seconds),
+                )
             else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    future = pool.submit(tool.handler, validated_args, ctx)
-                    output_model, artifacts, untrusted = future.result(timeout=tool.timeout_seconds)
+                done_event = threading.Event()
+                outcome_box: dict[str, Any] = {}
+
+                def _thread_runner() -> None:
+                    try:
+                        outcome_box["result"] = tool.handler(validated_args, exec_ctx)
+                    except BaseException as exc:
+                        outcome_box["error"] = exc
+                    finally:
+                        done_event.set()
+
+                # Daemon thread prevents CPython atexit / ThreadPoolExecutor._python_exit
+                # from blocking CLI termination when an uncooperative worker hangs.
+                worker_thread = threading.Thread(
+                    target=_thread_runner,
+                    name=f"tool_{tool_name}",
+                    daemon=True,
+                )
+                worker_thread.start()
+                finished = done_event.wait(timeout=float(tool.timeout_seconds))
+                if not finished:
+                    exec_ctx.cancel_event.set()
+                    grace = min(0.05, max(0.01, float(tool.timeout_seconds) * 0.1))
+                    finished = done_event.wait(timeout=grace)
+                if not finished:
+                    still_running = worker_thread.is_alive()
+                    is_indeterminate = still_running and not tool.idempotent
+                    data = {
+                        "timeout_seconds": tool.timeout_seconds,
+                        "worker_still_running": still_running,
+                        "worker_terminated": False,
+                        "outcome_uncertain": still_running,
+                        "side_effect_may_have_occurred": not tool.idempotent,
+                    }
+                    if is_indeterminate:
+                        err_msg = (
+                            f"Tool '{tool_name}' timed out after {tool.timeout_seconds}s while a "
+                            "non-idempotent worker may still be running; outcome is indeterminate "
+                            "and automatic retry is disabled."
+                        )
+                        err_cat = "timeout_indeterminate"
+                    else:
+                        err_msg = f"Tool '{tool_name}' timed out after {tool.timeout_seconds}s."
+                        err_cat = "timeout"
+                    return ToolExecutionResult(
+                        call_id=ctx.call_id,
+                        tool_name=tool_name,
+                        status=ToolStatus.TIMEOUT,
+                        data=data,
+                        error_message=err_msg,
+                        error_category=err_cat,
+                        duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                    )
+                if "error" in outcome_box:
+                    raise outcome_box["error"]
+                output_model, artifacts, untrusted = outcome_box["result"]
 
             validated_output = tool.output_schema.model_validate(
                 output_model.model_dump() if isinstance(output_model, BaseModel) else output_model
@@ -133,12 +205,43 @@ class ToolRegistry:
                 artifacts=artifacts,
                 untrusted_content=untrusted,
             )
-        except (concurrent.futures.TimeoutError, subprocess.TimeoutExpired):
+        except IsolatedProcessTimeoutError as exc:
+            exec_ctx.cancel_event.set()
+            is_indeterminate = not tool.idempotent
             return ToolExecutionResult(
                 call_id=ctx.call_id,
                 tool_name=tool_name,
                 status=ToolStatus.TIMEOUT,
-                error_message=f"Tool '{tool_name}' timed out after {tool.timeout_seconds}s.",
+                data={
+                    "timeout_seconds": tool.timeout_seconds,
+                    "worker_pid": exc.worker_pid,
+                    "worker_terminated": exc.worker_terminated,
+                    "worker_still_running": exc.worker_still_running,
+                    "outcome_uncertain": is_indeterminate or exc.worker_still_running,
+                    "side_effect_may_have_occurred": not tool.idempotent,
+                },
+                error_message=SecretRedactor.redact_text(
+                    f"{exc} Outcome is indeterminate and automatic retry is disabled."
+                    if is_indeterminate
+                    else str(exc)
+                ),
+                error_category="timeout_indeterminate" if is_indeterminate else "timeout",
+                duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
+            )
+        except subprocess.TimeoutExpired:
+            exec_ctx.cancel_event.set()
+            return ToolExecutionResult(
+                call_id=ctx.call_id,
+                tool_name=tool_name,
+                status=ToolStatus.TIMEOUT,
+                data={
+                    "timeout_seconds": tool.timeout_seconds,
+                    "worker_still_running": False,
+                    "worker_terminated": True,
+                    "outcome_uncertain": False,
+                    "process_terminated": True,
+                },
+                error_message=f"Tool '{tool_name}' timed out after {tool.timeout_seconds}s and its subprocess was terminated.",
                 error_category="timeout",
                 duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
             )
@@ -191,6 +294,32 @@ class ToolRegistry:
                     data={"status_code": getattr(exc, "status_code", None), "url": getattr(exc, "url", None)},
                     error_message=SecretRedactor.redact_text(str(exc)),
                     error_category="http_error",
+                    duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                )
+            if exc_name == "ProcessInspectionError":
+                app_name = getattr(exc, "app_name", None)
+                return ToolExecutionResult(
+                    call_id=ctx.call_id,
+                    tool_name=tool_name,
+                    status=ToolStatus.ERROR,
+                    data={
+                        "app_name": app_name,
+                        "status": "unknown",
+                        "is_running": None,
+                        "inspection_failed": True,
+                    },
+                    error_message=SecretRedactor.redact_text(str(exc)),
+                    error_category="process_inspection_error",
+                    duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
+                )
+            if exc_name == "RestrictedCommandFailedError":
+                return ToolExecutionResult(
+                    call_id=ctx.call_id,
+                    tool_name=tool_name,
+                    status=ToolStatus.ERROR,
+                    data=dict(getattr(exc, "data", {}) or {}),
+                    error_message=SecretRedactor.redact_text(str(exc)),
+                    error_category=str(getattr(exc, "error_category", "command_failed")),
                     duration_ms=round((time.perf_counter() - start) * 1000.0, 2),
                 )
             is_mcp_err = exc_name == "MCPToolExecutionError"

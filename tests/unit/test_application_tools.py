@@ -206,12 +206,12 @@ def test_check_status_proxy_launch_polling_and_force_fallback(isolated_config, m
     ctx = ToolContext(workspace_root=isolated_config.workspace_dir, config=isolated_config)
     monkeypatch.setattr(app_tools.time, "sleep", lambda _: None)
 
-    monkeypatch.setattr(app_tools, "_find_running_pids", lambda names: [2222])
+    monkeypatch.setattr(app_tools, "_find_running_pids", lambda names, **_kw: [2222])
     st_on = reg.execute("check_application_status", {"app_name": "calculator"}, ctx)
     assert st_on.status == ToolStatus.SUCCESS
     assert st_on.data["is_running"] is True and st_on.data["pids"] == [2222]
 
-    monkeypatch.setattr(app_tools, "_find_running_pids", lambda names: [])
+    monkeypatch.setattr(app_tools, "_find_running_pids", lambda names, **_kw: [])
     st_off = reg.execute("check_application_status", {"app_name": "calculator"}, ctx)
     assert st_off.status == ToolStatus.SUCCESS
     assert st_off.data["is_running"] is False and st_off.data["pids"] == []
