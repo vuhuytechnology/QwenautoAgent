@@ -1,0 +1,47 @@
+# Python / virtual environment
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Testing & linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Environment & secrets
+.env
+*.pem
+*.key
+
+# Runtime logs & local databases
+logs/*.log
+logs/*.jsonl
+storage/*.db
+storage/*.db-shm
+storage/*.db-wal
+storage/artifacts/
+storage/browser_profile/
+storage/STOP
+
+# Generated workspace scratch outputs (keep .gitkeep)
+workspace/*
+!workspace/.gitkeep
+
+# Local model blobs / training datasets
+models/
+*.gguf
+data/training/*
+!data/training/.gitkeep
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

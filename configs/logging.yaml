@@ -1,0 +1,7 @@
+level: INFO
+console_level: WARNING
+jsonl_log_path: logs/agent.jsonl
+rotation: "10 MB"
+retention: "7 days"
+langsmith_enabled: false
+langsmith_project: local-computer-agent

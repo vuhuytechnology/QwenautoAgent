@@ -1,0 +1,9 @@
+provider: ollama
+model: qwen3.5:4b
+quantization: Q4_K_M
+base_url: http://localhost:11434
+context_window: 8192
+temperature: 0.1
+num_predict: 1024
+request_timeout: 180.0
+reasoning: false

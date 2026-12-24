@@ -1,0 +1,9 @@
+max_iterations: 20
+max_retries: 3
+default_tool_timeout: 30.0
+max_output_chars: 4000
+max_file_size_bytes: 524288
+max_history_messages: 12
+context_budget_ratio: 0.80
+enable_llm_planner: true
+enable_llm_final_response: true

@@ -1,0 +1,9 @@
+headless: true
+navigation_timeout_ms: 20000
+action_timeout_ms: 10000
+profile_dir: storage/browser_profile
+max_content_chars: 5000
+max_interactive_elements: 60
+viewport_width: 1280
+viewport_height: 800
+allow_downloads: false

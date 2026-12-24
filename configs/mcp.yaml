@@ -1,0 +1,32 @@
+# External MCP servers (stdio transport).
+# Disabled by default so the 15 built-in local tools remain unchanged.
+# Security rule: NEVER put real token values in this file. List only environment
+# variable NAMES in `env_vars`, and set their values in your shell or `.env`.
+
+enabled: false
+servers: []
+
+# Example configuration (copy and adjust command/args/env_vars for your server):
+#
+# enabled: true
+# servers:
+#   - name: repo_tracker
+#     enabled: true
+#     transport: stdio
+#     command: npx
+#     args:
+#       - "-y"
+#       - "@modelcontextprotocol/server-github"
+#     env_vars:
+#       - "GITHUB_PERSONAL_ACCESS_TOKEN"
+#     startup_timeout_seconds: 15.0
+#     allowed_tools:
+#       - name: list_issues
+#         required_permissions:
+#           - READ_ONLY
+#         risk_level: LOW
+#         idempotent: true
+#         keywords:
+#           - issue
+#           - issues
+#           - repo

@@ -1,0 +1,87 @@
+default_policy: deny
+human_approval_enabled: false
+allowed_categories:
+  - READ_ONLY
+  - WORKSPACE_WRITE
+  - BROWSER_NAVIGATION
+  - RESTRICTED_COMMAND
+approval_required_categories:
+  - EXTERNAL_SIDE_EFFECT
+denied_categories:
+  - DESTRUCTIVE_ACTION
+  - SENSITIVE_DATA_ACCESS
+allow_restricted_terminal: true
+allow_overwrite_with_approval: true
+allow_localhost_browser: false
+emergency_stop_file: storage/STOP
+sensitive_file_patterns:
+  - ".env"
+  - ".env.*"
+  - "*.pem"
+  - "*.key"
+  - "*.pfx"
+  - "*.p12"
+  - "id_rsa*"
+  - "id_ed25519*"
+  - "*credentials*"
+  - "*secret*"
+  - "*cookies*"
+  - "Login Data"
+  - "Web Data"
+  - "Cookies"
+allowed_applications:
+  - alias: notepad
+    executable: notepad.exe
+    process_names: ["notepad.exe"]
+    allow_close: true
+  - alias: calculator
+    executable: calc.exe
+    process_names: ["CalculatorApp.exe", "Calculator.exe", "calc.exe"]
+    allow_close: true
+  - alias: paint
+    executable: mspaint.exe
+    process_names: ["mspaint.exe"]
+    allow_close: true
+  - alias: explorer
+    executable: explorer.exe
+    process_names: ["explorer.exe"]
+    allow_close: false
+  - alias: vscode
+    executable: code
+    process_names: ["Code.exe"]
+    allow_close: true
+    winget_id: "Microsoft.VisualStudioCode"
+    official_url: "https://code.visualstudio.com/"
+  - alias: edge
+    executable: msedge.exe
+    process_names: ["msedge.exe"]
+    allow_close: true
+  - alias: chrome
+    executable: chrome.exe
+    process_names: ["chrome.exe"]
+    allow_close: true
+    winget_id: "Google.Chrome"
+    official_url: "https://www.google.com/chrome/"
+  - alias: discord
+    executable: "%LOCALAPPDATA%/Discord/Discord.exe"
+    process_names: ["Discord.exe"]
+    allow_close: true
+    winget_id: "Discord.Discord"
+    official_url: "https://discord.com/download"
+  - alias: settings
+    executable: explorer.exe
+    launch_args: ["ms-settings:"]
+    process_names: ["SystemSettings.exe"]
+    allow_close: true
+  - alias: steam
+    executable: "D:/GAME/steam.exe"
+    process_names: ["steam.exe"]
+    allow_close: true
+    winget_id: "Valve.Steam"
+    official_url: "https://store.steampowered.com/about/"
+  - alias: spotify
+    executable: "%APPDATA%/Spotify/Spotify.exe"
+    process_names: ["Spotify.exe"]
+    allow_close: true
+    winget_id: "Spotify.Spotify"
+    official_url: "https://www.spotify.com/download/windows/"

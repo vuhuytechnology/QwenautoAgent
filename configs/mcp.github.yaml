@@ -1,0 +1,50 @@
+# GitHub MCP Server (stdio transport) — read-only allowlist.
+# Security rule: NEVER put token values in this file.
+# Set `GITHUB_PERSONAL_ACCESS_TOKEN` in gitignored `.env` or in your shell environment.
+
+enabled: true
+servers:
+  - name: github
+    enabled: true
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@modelcontextprotocol/server-github"
+    env_vars:
+      - "GITHUB_PERSONAL_ACCESS_TOKEN"
+    startup_timeout_seconds: 60.0
+    allowed_tools:
+      - name: list_issues
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - issue
+          - issues
+          - repo
+          - repository
+          - github
+      - name: get_issue
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - issue
+          - detail
+          - repo
+          - github
+      - name: search_repositories
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - search
+          - repo
+          - repository
+          - repositories
+          - tìm
+          - github

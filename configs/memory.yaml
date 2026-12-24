@@ -1,0 +1,5 @@
+enable_sqlite_checkpoints: true
+checkpoint_db_path: storage/checkpoints.db
+state_db_path: storage/agent_state.db
+artifacts_dir: storage/artifacts
+in_memory_only: false
