@@ -52,6 +52,7 @@ from local_agent.tools.browser import BrowserSessionManager, register_browser_to
 from local_agent.tools.filesystem import register_filesystem_tools
 from local_agent.tools.registry import ToolRegistry
 from local_agent.tools.terminal import register_terminal_tools
+from local_agent.tools.web_research import register_web_research_tools
 
 
 @dataclass
@@ -110,6 +111,7 @@ def build_default_registry(config: AppConfig) -> ToolRegistry:
     registry = ToolRegistry()
     register_filesystem_tools(registry, default_timeout=config.agent.default_tool_timeout)
     register_browser_tools(registry, default_timeout=config.agent.default_tool_timeout)
+    register_web_research_tools(registry, default_timeout=config.agent.default_tool_timeout)
     register_terminal_tools(registry, default_timeout=config.agent.default_tool_timeout)
     register_application_tools(registry, default_timeout=config.agent.default_tool_timeout)
     register_app_installer_tools(registry, default_timeout=config.agent.default_tool_timeout)

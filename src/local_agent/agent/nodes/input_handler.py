@@ -7,7 +7,11 @@ from typing import Any
 
 from langgraph.types import Overwrite
 
-from local_agent.agent.requirements import classify_request_intent, resolve_contextual_references
+from local_agent.agent.requirements import (
+    classify_request_intent,
+    is_repository_star_ranking,
+    resolve_contextual_references,
+)
 from local_agent.agent.state import AgentState
 from local_agent.schemas.models import ApprovalStatus, TaskStatus, ToolCategory
 
@@ -76,7 +80,13 @@ def make_input_handler_node(deps: Any) -> Any:
             }
 
         aliases = {app.alias for app in deps.config.security.allowed_applications}
-        request_intent = classify_request_intent(user_input, allowed_app_aliases=aliases)
+        all_tools = deps.tool_registry.list_tools()
+        lookup_tools = deps.context_manager.select_tool_names(
+            all_tools, [ToolCategory.MCP], query_text=user_input, read_only_only=True
+        )
+        request_intent = classify_request_intent(
+            user_input, allowed_app_aliases=aliases, matching_lookup_tool=bool(lookup_tools)
+        )
         ctx_refs = resolve_contextual_references(
             user_input, prior_messages, allowed_app_aliases=aliases
         )
@@ -84,10 +94,29 @@ def make_input_handler_node(deps: Any) -> Any:
             "apps": list(ctx_refs.get("apps") or []),
             "files": list(ctx_refs.get("files") or []),
         }
-        all_tools = deps.tool_registry.list_tools()
         if ctx_refs.get("status_query") and contextual_targets["apps"]:
             request_intent = "status_query"
             categories = [ToolCategory.DESKTOP.value]
+        elif request_intent == "lookup":
+            categories = [ToolCategory.MCP.value]
+            if is_repository_star_ranking(user_input):
+                lookup_tools = [
+                    tool.name for tool in all_tools
+                    if tool.name in lookup_tools and tool.remote_name == "search_repositories"
+                ]
+            if not lookup_tools:
+                return {
+                    **turn,
+                    "session_id": session_id,
+                    "task_id": task_id,
+                    "request_intent": request_intent,
+                    "task_status": TaskStatus.FAILED.value,
+                    "final_response": (
+                        "Phiên này chưa có công cụ tra cứu GitHub phù hợp. "
+                        "Hãy chọn mcp.github.yaml trong giao diện hoặc mở CLI bằng "
+                        "local-agent chat --mcp-config configs/mcp.github.yaml rồi hỏi lại."
+                    ),
+                }
         elif request_intent in {"guidance", "prohibition", "chat"}:
             categories = [ToolCategory.GENERAL.value]
         elif request_intent == "status_query":
@@ -130,6 +159,7 @@ def make_input_handler_node(deps: Any) -> Any:
             "user_input": user_input,
             "request_intent": request_intent,
             "contextual_targets": contextual_targets,
+            "available_tools": lookup_tools if request_intent == "lookup" else [],
             "active_categories": categories,
             "task_status": TaskStatus.PLANNING.value,
         }

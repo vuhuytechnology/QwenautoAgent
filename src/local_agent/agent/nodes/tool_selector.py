@@ -7,8 +7,10 @@ import json
 import uuid
 from typing import Any
 
+from local_agent.agent.repository_ranking import global_ranking_arguments, ranked_search_arguments
 from local_agent.agent.requirements import (
     format_step_status_report,
+    is_repository_star_ranking,
     mark_unsatisfied_failed,
     reconcile_plan_steps,
 )
@@ -102,7 +104,14 @@ def make_tool_selector_node(deps: Any) -> Any:
 
         try:
             step = plan[step_idx] if plan else {}
-            if (
+            user_input = state.get("user_input", "")
+            ranking = request_intent == "lookup" and is_repository_star_ranking(user_input)
+            ranking_args = global_ranking_arguments(user_input) if ranking else None
+            if ranking_args and len(available_names) == 1:
+                response = ModelResponse(tool_calls=[NormalizedToolCall(
+                    call_id=f"call_{uuid.uuid4().hex[:10]}", name=available_names[0], arguments=ranking_args,
+                )])
+            elif (
                 request_intent not in {"guidance", "prohibition"}
                 and step.get("application_tool")
                 and step["status"] == "in_progress"
@@ -145,6 +154,8 @@ def make_tool_selector_node(deps: Any) -> Any:
 
         if response.tool_calls:
             chosen = response.tool_calls[0]
+            if ranking and chosen.name in available_names:
+                chosen = chosen.model_copy(update={"arguments": ranked_search_arguments(chosen.arguments, user_input)})
             call_id = chosen.call_id or f"call_{uuid.uuid4().hex[:10]}"
             completed_tool_count = sum(
                 1 for r in (state.get("tool_results") or []) if r.get("status") == ToolStatus.SUCCESS.value

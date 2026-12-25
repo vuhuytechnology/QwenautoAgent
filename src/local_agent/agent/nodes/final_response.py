@@ -41,12 +41,6 @@ def make_final_response_node(deps: Any) -> Any:
                     lines.append(f"- {art.get('name')} ({art.get('path')}, {art.get('size_bytes')} bytes)")
             response_text = "\n".join(lines)
 
-        if status == TaskStatus.COMPLETED.value and artifacts and "artifact" not in response_text.lower():
-            art_summary = ", ".join(
-                f"{a.get('name')} ({a.get('size_bytes', 0)}B)" for a in artifacts[-5:]
-            )
-            response_text = f"{response_text}\n\nVerified artifacts: {art_summary}"
-
         if deps.history_store is not None:
             deps.history_store.upsert_task(
                 task_id=task_id,

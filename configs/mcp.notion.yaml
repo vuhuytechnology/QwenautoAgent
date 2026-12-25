@@ -1,0 +1,42 @@
+# Notion MCP Server template (stdio transport).
+# Security rule: NEVER put real token values in this file.
+# Set `NOTION_TOKEN` in your gitignored `.env` or shell environment before running:
+#   local-agent tools --mcp-config configs/mcp.notion.yaml
+
+enabled: true
+servers:
+  - name: notion
+    enabled: true
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@notionhq/notion-mcp-server"
+    env_vars:
+      - "NOTION_TOKEN"
+    startup_timeout_seconds: 60.0
+    allowed_tools:
+      - name: API-post-search
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords: [notion, search, page, database, tìm]
+      - name: API-retrieve-a-page
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords: [notion, page, retrieve, read, đọc]
+      - name: API-get-block-children
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords: [notion, page, content, block, read]
+      - name: API-post-page
+        required_permissions:
+          - EXTERNAL_SIDE_EFFECT
+        risk_level: HIGH
+        idempotent: false
+        keywords: [notion, create, page, write, tạo]

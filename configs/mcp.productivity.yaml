@@ -1,0 +1,99 @@
+# Local Productivity MCP Server (SQLite notes, tasks & read-only SQL).
+# Zero external API keys required. Data is stored under `<LOCAL_AGENT_STORAGE_DIR>/productivity.db`.
+
+enabled: true
+servers:
+  - name: productivity
+    enabled: true
+    transport: stdio
+    command: python
+    args:
+      - "-m"
+      - "local_agent.mcp.servers.sqlite_notes_server"
+    env_vars: []
+    startup_timeout_seconds: 20.0
+    allowed_tools:
+      - name: list_notes
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - note
+          - notes
+          - ghi chú
+          - liệt kê
+          - productivity
+      - name: search_notes
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - note
+          - notes
+          - search
+          - tìm
+          - ghi chú
+      - name: add_note
+        required_permissions:
+          - WORKSPACE_WRITE
+        risk_level: LOW
+        idempotent: false
+        keywords:
+          - note
+          - notes
+          - add
+          - save
+          - ghi chú
+          - thêm
+          - lưu
+      - name: list_tasks
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - task
+          - tasks
+          - todo
+          - việc
+          - công việc
+          - nhiệm vụ
+      - name: add_task
+        required_permissions:
+          - WORKSPACE_WRITE
+        risk_level: LOW
+        idempotent: false
+        keywords:
+          - task
+          - todo
+          - add
+          - thêm
+          - việc
+          - công việc
+      - name: complete_task
+        required_permissions:
+          - WORKSPACE_WRITE
+        risk_level: MEDIUM
+        idempotent: false
+        keywords:
+          - task
+          - todo
+          - complete
+          - done
+          - hoàn thành
+          - xong
+      - name: query_readonly_sql
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords:
+          - sql
+          - sqlite
+          - query
+          - select
+          - database
+          - truy vấn
+          - bảng

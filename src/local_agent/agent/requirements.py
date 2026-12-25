@@ -11,9 +11,18 @@ from local_agent.agent.conditionals import normalize_app_alias
 from local_agent.context.manager import strip_negated_phrases
 from local_agent.schemas.models import PlanStep, ToolCategory, ToolStatus
 
-RequestIntent = Literal["guidance", "status_query", "prohibition", "action", "chat"]
+RequestIntent = Literal["guidance", "status_query", "prohibition", "action", "lookup", "chat"]
 
 _URL_RE = re.compile(r"(?i)https?://\S+|www\.\S+")
+_REPOSITORY_RE = re.compile(r"(?i)\b(?:github|repos?|repositories|repository|kho mã nguồn)\b")
+_STAR_RE = re.compile(r"(?i)\b(?:stars?|starred|sao)\b")
+_RANKING_RE = re.compile(r"(?i)\b(?:top|most|highest|ranked|ranking|nhất|hàng đầu|xếp hạng)\b")
+_LOOKUP_VERBS_RE = re.compile(r"(?i)\b(?:tìm(?: kiếm)?|liệt kê|tra cứu|xem|lấy|find|search|list|get)\b")
+_LOCAL_SEARCH_TARGET_RE = re.compile(r"(?i)\b(?:workspace|files?|tệp|thư mục|directories|directory|folders?)\b")
+_LIVE_LOOKUP_RE = re.compile(
+    r"(?i)\b(?:hiện tại|hôm nay|mới nhất|gần đây|bao nhiêu|hàng đầu|xếp hạng|"
+    r"today|currently|current|latest|how many|top|highest)\b"
+)
 _QUOTED_SPAN_RE = re.compile(r"""(['"`])(?P<inner>[^'"`\r\n]+)\1""")
 
 _WEB_TLDS = frozenset({"com", "org", "net", "io", "dev", "gov", "edu", "app", "ai", "co"})
@@ -76,7 +85,11 @@ _SEQ_MUTATION_AFTER_CHECK_RE = re.compile(
 )
 
 _WRITE_VERB_RE = re.compile(
-    r"(?i)\b(?P<verb>create|write|save|store|export|overwrite|dump|tạo|ghi\s+đè|ghi|lưu|xuất)\b"
+    r"(?i)\b(?P<verb>create|write|save|store|export|overwrite|dump|(?<!nhân\s)(?<!sáng\s)(?<!đào\s)(?<!cấu\s)(?<!chế\s)(?<!tái\s)tạo|ghi\s+đè|ghi(?!\s+chú\b)|lưu|xuất)\b"
+)
+_PERSISTENCE_VERBS = frozenset({"save", "store", "export", "write", "dump", "overwrite", "lưu", "ghi", "ghi đè", "xuất"})
+_FILE_NOUN_AFTER_CREATE_RE = re.compile(
+    r"(?i)\b(?:file|files|tệp|báo\s+cáo|report|summary|markdown|document)\b"
 )
 _NON_FILE_WRITE_OBJ_RE = re.compile(
     r"(?i)^\s*(?:a\s+|an\s+|the\s+|new\s+|một\s+)?(?:folder|directory|dir|thư\s+mục|issue|pr|pull\s+request|repo|repository|branch|comment|tag)\b"
@@ -116,7 +129,7 @@ _GENERIC_READ_RE = re.compile(
     r"(?i)\b(?:read\s+(?:the\s+|a\s+|an\s+)?[\w-]*\s*file|đọc\s+(?:file|tệp))\b"
 )
 _BROWSER_INTENT_RE = re.compile(
-    r"(?i)(?:https?://|www\.|\b(?:open|navigate|browse|fetch|scrape|extract)\b.{0,40}\b(?:page|webpage|website|url|browser|site)\b)"
+    r"(?i)(?:https?://|www\.|\b(?:open|navigate|browse|fetch|scrape|extract)\b.{0,40}\b(?:page|webpage|website|url|browser|site)\b|\b(?:web\s+search|search\s+(?:the\s+)?web|duckduckgo|wikipedia|wiki|arxiv)\b|tìm\s+trên\s+mạng|tìm\s+kiếm\s+trên\s+mạng|tra\s+cứu)"
 )
 _IMPERATIVE_ACTION_RE = re.compile(
     r"(?i)\b(?:read|list|search|find|create|write|save|store|export|overwrite|open|launch|start|close|quit|stop|shut\s+down|shutdown|"
@@ -544,10 +557,15 @@ def _extract_status_query_apps(
     return []
 
 
+def is_repository_star_ranking(text: str) -> bool:
+    return bool(_REPOSITORY_RE.search(text) and _STAR_RE.search(text) and _RANKING_RE.search(text))
+
+
 def classify_request_intent(
     user_input: str,
     *,
     allowed_app_aliases: set[str] | None = None,
+    matching_lookup_tool: bool = False,
 ) -> RequestIntent:
     """Single source of truth classifying user requests across all orchestration nodes."""
     text = (user_input or "").strip()
@@ -556,6 +574,21 @@ def classify_request_intent(
     positive = strip_negated_phrases(text)
     if not positive:
         return "prohibition"
+
+    # A ranked data question can also begin with "what are" or end with "là gì?".
+    ranking = is_repository_star_ranking(positive)
+    if ranking or (matching_lookup_tool and _LIVE_LOOKUP_RE.search(positive)):
+        question = re.sub(r"(?i)^\s*what (?:is|are)\b|\blà gì\s*\??\s*$", "", positive)
+        # Retrieval verbs describe the lookup itself. Keep explicit local searches
+        # and additional actions such as saving a report in the ordinary planner.
+        other_actions = _LOOKUP_VERBS_RE.sub(" ", positive)
+        if not (
+            _VI_GUIDANCE_RE.search(question)
+            or _EN_GUIDANCE_RE.search(question)
+            or _LOCAL_SEARCH_TARGET_RE.search(positive)
+            or _IMPERATIVE_ACTION_RE.search(other_actions)
+        ):
+            return "lookup"
 
     # 1. Guidance / how-to / conceptual questions (checked BEFORE action verbs!)
     if _VI_GUIDANCE_RE.search(positive) or _EN_GUIDANCE_RE.search(positive):
@@ -872,8 +905,13 @@ def extract_verifiable_steps(
                     last_file = target
                     found_in_chunk.append((m_wv.start(), "file_write", target))
                 else:
-                    # Keep write obligation unresolved instead of dropping it
-                    found_in_chunk.append((m_wv.start(), "file_write_unresolved", None))
+                    norm_verb = re.sub(r"\s+", " ", m_wv.group("verb").casefold())
+                    tail_after = chunk[m_wv.end() :]
+                    if norm_verb in _PERSISTENCE_VERBS or _FILE_NOUN_AFTER_CREATE_RE.search(tail_after):
+                        # Keep write obligation unresolved instead of dropping it
+                        found_in_chunk.append((m_wv.start(), "file_write_unresolved", None))
+                    else:
+                        continue
                 # Consume whole tail after the write verb for this chunk only when no later action verb follows
                 break
 
@@ -1010,12 +1048,28 @@ def extract_verifiable_steps(
                 )
             )
         elif kind == "browser_fetch":
+            has_url = bool(re.search(r"(?i)(?:https?://|www\.)", positive))
+            if not has_url and re.search(r"(?i)\b(?:wikipedia|wiki)\b", positive):
+                b_desc = "Search Wikipedia using wikipedia_search"
+                b_crit = "wikipedia_search returned SUCCESS."
+            elif not has_url and re.search(r"(?i)\barxiv\b|bài\s+báo\s+khoa\s+học", positive):
+                b_desc = "Search arXiv papers using arxiv_search"
+                b_crit = "arxiv_search returned SUCCESS."
+            elif not has_url and re.search(
+                r"(?i)\b(?:web\s+search|search\s+(?:the\s+)?web|duckduckgo)\b|tìm\s+trên\s+mạng|tìm\s+kiếm\s+trên\s+mạng|tra\s+cứu",
+                positive,
+            ):
+                b_desc = "Search the web using web_search"
+                b_crit = "web_search returned SUCCESS."
+            else:
+                b_desc = "Retrieve webpage content using browser tools"
+                b_crit = "Browser navigation/content retrieval returned SUCCESS."
             steps.append(
                 _step_dict(
                     idx,
-                    "Retrieve webpage content using browser tools",
+                    b_desc,
                     ToolCategory.BROWSER,
-                    "Browser navigation/content retrieval returned SUCCESS.",
+                    b_crit,
                     {"type": "browser_fetch"},
                     depends_on=deps,
                 )
@@ -1163,7 +1217,14 @@ def _result_matches_step(
     if vtype == "file_search":
         return tool_name == "search_files"
     if vtype == "browser_fetch":
-        return tool_name in {"browser_open", "browser_navigate", "browser_get_content"}
+        return tool_name in {
+            "browser_open",
+            "browser_navigate",
+            "browser_get_content",
+            "web_search",
+            "wikipedia_search",
+            "arxiv_search",
+        }
     if vtype == "mcp_call":
         return "__" in tool_name
     if vtype == "terminal_cmd":
@@ -1221,6 +1282,9 @@ def _result_matches_step(
                 "browser_click",
                 "browser_fill",
                 "browser_screenshot",
+                "web_search",
+                "wikipedia_search",
+                "arxiv_search",
             },
             "terminal": {"run_restricted_command"},
         }

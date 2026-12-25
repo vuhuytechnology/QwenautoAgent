@@ -14,10 +14,18 @@ from local_agent.schemas.models import PermissionCategory, ToolCategory, ToolExe
 from local_agent.security.validators import PromptInjectionGuard
 
 _BROWSER_KEYWORD_RE = re.compile(
-    r"(?i)(https?://|www\.|\b(web|webpage|website|page|url|browser|browse|navigate|click|screenshot|scrape|example\.com|online|link|form)\b)"
+    r"(?i)(https?://|www\.|\b(web|webpage|website|page|url|browser|browse|navigate|click|screenshot|scrape|example\.com|online|link|form|web\s+search|search\s+(?:the\s+)?web|web\s+research|online\s+research|research\s+paper|duckduckgo|wikipedia|wiki|arxiv|paper|papers|news|latest)\b|tìm\s+trên\s+mạng|tìm\s+kiếm\s+trên\s+mạng|tra\s+cứu|tin\s+tức|bài\s+báo\s+khoa\s+học)"
 )
 _FILESYSTEM_KEYWORD_RE = re.compile(
-    r"(?i)(\b(file|files|folder|directory|dir|read|write|create|save|report|search|list|info|workspace|note|notes|markdown|txt|json|csv|summary|document|overwrite|changelog|readme|lưu|ghi|tạo|đọc|tìm|tệp|thư\s+mục|báo\s+cáo|ghi\s+đè)\b|\b[\w-]+\.(?!com\b|org\b|net\b|io\b|dev\b|gov\b|edu\b)[A-Za-z][A-Za-z0-9]{0,11}\b)"
+    r"(?i)(\b(file|files|folder|directory|dir|read|write|create|save|report|search(?!\s+(?:wikipedia|wiki|arxiv|the\s+web|web\b))|list|info|workspace|note|notes|markdown|txt|json|csv|summary|document|overwrite|changelog|readme|lưu|ghi|(?<!nhân\s)(?<!sáng\s)(?<!đào\s)(?<!cấu\s)(?<!chế\s)(?<!tái\s)tạo|đọc|tìm(?!\s+(?:trên\s+mạng|kiếm\s+trên\s+mạng|wikipedia|arxiv))|tệp|thư\s+mục|báo\s+cáo|ghi\s+đè)\b|\b[\w-]+\.(?!com\b|org\b|net\b|io\b|dev\b|gov\b|edu\b)[A-Za-z][A-Za-z0-9]{0,11}\b)"
+)
+
+_RESEARCH_TOOL_NAMES = frozenset({"web_search", "wikipedia_search", "arxiv_search"})
+_RESEARCH_KEYWORD_RE = re.compile(
+    r"(?i)(?:\b(?:wikipedia|wiki|arxiv|web\s+search|search\s+(?:the\s+)?web|duckduckgo)\b|tìm\s+trên\s+mạng|tìm\s+kiếm\s+trên\s+mạng|tra\s+cứu|bài\s+báo\s+khoa\s+học)"
+)
+_EXPLICIT_BROWSER_INTERACTION_RE = re.compile(
+    r"(?i)(?:https?://|www\.|\b(?:browser|click|fill|screenshot|form|webpage|website|navigate|open\s+(?:the\s+)?(?:page|site|url))\b|trình\s+duyệt|mở\s+trang|chụp\s+ảnh)"
 )
 _TERMINAL_KEYWORD_RE = re.compile(
     r"(?i)(python version|git status|pytest|run test|dependencies|pip list|installed packages|workspace tree|\bterminal\b|\bcommand\b)"
@@ -208,8 +216,23 @@ def _tool_metadata_tokens(tool: Any) -> set[str]:
     return _extract_tokens(" ".join(parts))
 
 
+_GENERIC_ACTION_VERBS = frozenset(
+    {
+        "search", "list", "get", "find", "fetch", "read", "write", "create", "add", "save",
+        "update", "edit", "delete", "remove", "run", "open", "close", "check", "show", "view",
+        "complete", "done", "query",
+        "tìm", "kiếm", "liệt", "kê", "lấy", "đọc", "viết", "ghi", "tạo", "thêm", "lưu", "sửa",
+        "xóa", "chạy", "mở", "đóng", "xem", "hoàn", "thành", "xong", "truy", "vấn",
+    }
+)
+
+
 def score_tool_relevance(tool: Any, query_text: str) -> int:
-    """Generic metadata token overlap score between query text and a registered tool."""
+    """Generic metadata token overlap score between query text and a registered tool.
+
+    Requires at least one non-generic (domain/noun) token match so generic verbs like
+    'tìm' or 'search' never hijack unrelated web/filesystem tasks into an MCP server.
+    """
     if not query_text.strip():
         return 0
     query_tokens = _extract_tokens(query_text)
@@ -218,6 +241,9 @@ def score_tool_relevance(tool: Any, query_text: str) -> int:
     meta_tokens = _tool_metadata_tokens(tool)
     overlap = query_tokens & meta_tokens
     if not overlap:
+        return 0
+    # Require at least one domain-specific (non-generic-verb) overlapping token
+    if not (overlap - _GENERIC_ACTION_VERBS):
         return 0
     # Slightly weight matches against tool name / explicit keywords
     name_kw_tokens = _extract_tokens(
@@ -327,10 +353,24 @@ class ContextManager:
             perms = list(getattr(tool, "required_permissions", None) or [])
             return bool(perms) and all(p == PermissionCategory.READ_ONLY for p in perms)
 
+        keyword_only_research = (
+            ToolCategory.BROWSER in active
+            and bool(query_text)
+            and bool(_RESEARCH_KEYWORD_RE.search(query_text))
+            and not _EXPLICIT_BROWSER_INTERACTION_RE.search(query_text)
+        )
+
         selected: list[str] = [
             t.name
             for t in all_tools
-            if t.category != ToolCategory.MCP and t.category in active and _allowed(t)
+            if t.category != ToolCategory.MCP
+            and t.category in active
+            and _allowed(t)
+            and (
+                not keyword_only_research
+                or t.category != ToolCategory.BROWSER
+                or t.name in _RESEARCH_TOOL_NAMES
+            )
         ]
 
         if ToolCategory.MCP in active:

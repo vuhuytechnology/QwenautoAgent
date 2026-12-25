@@ -20,24 +20,55 @@ from local_agent.security.approval import ApprovalManager
 from local_agent.security.validators import SecretRedactor
 
 
-def _print_result(state: dict[str, Any]) -> None:
-    print(f"\n[Session] {state.get('session_id')}")
-    print(f"[Task]    {state.get('task_id')}")
-    print(f"[Status]  {state.get('task_status')}")
-    print(f"[Iters]   {state.get('iteration_count', 0)}")
+def _print_result(state: dict[str, Any], *, verbose: bool = False) -> None:
+    if verbose:
+        print(f"\n[Session] {state.get('session_id')}")
+        print(f"[Task]    {state.get('task_id')}")
+        print(f"[Status]  {state.get('task_status')}")
+        print(f"[Iters]   {state.get('iteration_count', 0)}")
+        if state.get("pending_interrupt"):
+            print("\n[HUMAN APPROVAL REQUIRED]")
+            print(json.dumps(state["pending_interrupt"], indent=2, ensure_ascii=False))
+            print(f"Resume with: local-agent resume --session {state.get('session_id')} --approve | --reject")
+            return
+        if state.get("final_response"):
+            print("\n--- Response ---")
+            print(state["final_response"])
+        artifacts = state.get("generated_artifacts") or []
+        if artifacts:
+            print("\n--- Artifacts ---")
+            for art in artifacts:
+                print(f"- {art.get('artifact_id')}: {art.get('name')} ({art.get('path')}, {art.get('size_bytes')}B)")
+        return
+
     if state.get("pending_interrupt"):
-        print("\n[HUMAN APPROVAL REQUIRED]")
-        print(json.dumps(state["pending_interrupt"], indent=2, ensure_ascii=False))
+        req = state["pending_interrupt"]
+        print("\n[Approval required]")
+        if req.get("reason"):
+            print(req["reason"])
+        if req.get("tool_name"):
+            print(f"Tool: {req['tool_name']}")
+        if req.get("arguments_redacted"):
+            print(f"Args: {json.dumps(req['arguments_redacted'], ensure_ascii=False)}")
         print(f"Resume with: local-agent resume --session {state.get('session_id')} --approve | --reject")
         return
-    if state.get("final_response"):
-        print("\n--- Response ---")
-        print(state["final_response"])
-    artifacts = state.get("generated_artifacts") or []
-    if artifacts:
-        print("\n--- Artifacts ---")
-        for art in artifacts:
-            print(f"- {art.get('artifact_id')}: {art.get('name')} ({art.get('path')}, {art.get('size_bytes')}B)")
+
+    response = str(state.get("final_response") or "").strip()
+    status = str(state.get("task_status") or "")
+    if status and status != "COMPLETED":
+        if response:
+            low = response.lower()
+            already_clear = any(
+                tok in low
+                for tok in (status.lower(), "failed", "error", "cancelled", "limit", "thất bại", "lỗi", "hủy")
+            )
+            print(f"\n{response}" if already_clear else f"\n[{status}] {response}")
+        else:
+            print(f"\n[{status}]")
+        return
+
+    if response:
+        print(f"\n{response}")
 
 
 def _handle_interactive_approval(runner: AgentRunner, state: dict[str, Any]) -> dict[str, Any]:
@@ -120,7 +151,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         state = runner.run(args.instruction, session_id=args.session)
         if args.auto_prompt and state.get("pending_interrupt"):
             state = _handle_interactive_approval(runner, state)
-        _print_result(state)
+        _print_result(state, verbose=bool(getattr(args, "verbose", False)))
         return 0 if state.get("task_status") in {"COMPLETED", "AWAITING_APPROVAL"} else 1
     finally:
         runner.close()
@@ -137,7 +168,7 @@ def cmd_resume(args: argparse.Namespace) -> int:
         approved = bool(args.approve and not args.reject)
         decision = {"approved": approved, "comment": args.comment or ""}
         state = runner.resume(args.session, decision)
-        _print_result(state)
+        _print_result(state, verbose=bool(getattr(args, "verbose", False)))
         return 0 if state.get("task_status") in {"COMPLETED", "CANCELLED"} else 1
     finally:
         runner.close()
@@ -167,7 +198,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
             session_id = str(state.get("session_id"))
             if state.get("pending_interrupt"):
                 state = _handle_interactive_approval(runner, state)
-            _print_result(state)
+            _print_result(state, verbose=bool(getattr(args, "verbose", False)))
     finally:
         runner.close()
     return 0
@@ -234,6 +265,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Prompt interactively on stdin when approval is required.",
     )
+    p_run.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print session, task, status, iteration, and artifact metadata.",
+    )
     p_run.set_defaults(func=cmd_run)
 
     p_res = sub.add_parser("resume", help="Resume a paused session awaiting human approval.")
@@ -243,11 +280,23 @@ def build_parser() -> argparse.ArgumentParser:
     group.add_argument("--approve", action="store_true", help="Approve pending action.")
     group.add_argument("--reject", action="store_true", help="Reject pending action.")
     p_res.add_argument("--comment", default="", help="Optional decision note.")
+    p_res.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print session, task, status, iteration, and artifact metadata.",
+    )
     p_res.set_defaults(func=cmd_resume)
 
     p_chat = sub.add_parser("chat", help="Start an interactive multi-turn CLI session.")
     p_chat.add_argument("--session", default=None, help="Optional session/thread ID.")
     p_chat.add_argument("--mcp-config", default=None, help="Optional path to an MCP YAML configuration file.")
+    p_chat.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print session, task, status, iteration, and artifact metadata.",
+    )
     p_chat.set_defaults(func=cmd_chat)
 
     p_eval = sub.add_parser("eval", help="Run the reproducible evaluation suite.")

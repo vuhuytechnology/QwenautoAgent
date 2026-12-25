@@ -22,7 +22,7 @@ from local_agent.config import (
     MCPServerConfig,
     MCPToolPolicyConfig,
 )
-from local_agent.mcp.client import MCPConfigurationError
+from local_agent.mcp.client import MCPConfigurationError, MCPToolAdapter
 from local_agent.models.provider import BaseModelProvider
 from local_agent.schemas.models import (
     ModelResponse,
@@ -255,6 +255,103 @@ def test_vietnamese_workflow_reads_mcp_issues_and_writes_issues_md(
     for issue in issues_data:
         assert issue["title"] in content
         assert issue["url"] in content
+
+
+def test_natural_issue_count_uses_read_only_mcp_tool(isolated_config) -> None:
+    cfg = isolated_config.model_copy(update={"mcp": _tracker_mcp_config()})
+    provider = FakeModelProvider(cfg.model, [
+        ModelResponse(tool_calls=[NormalizedToolCall(
+            call_id="issues", name="tracker__list_issues", arguments={"owner": "owner", "repo": "repo"}
+        )]),
+        ModelResponse(content="Có 2 issue đang mở."),
+    ])
+    runner = AgentRunner(cfg, model_provider=provider, enable_browser=False)
+    try:
+        state = runner.run("Repo owner/repo hiện tại có bao nhiêu issue?")
+    finally:
+        runner.close()
+    assert state["request_intent"] == "lookup"
+    assert state["task_status"] == TaskStatus.COMPLETED.value
+    assert provider.seen_tool_names[0] == ["tracker__list_issues"]
+    assert state["tool_results"][0]["status"] == ToolStatus.SUCCESS.value
+
+
+@pytest.mark.parametrize("prompt", [
+    "3 repo có nhiều star nhất github hiện tại, đưa cho tôi",
+    "tìm 3 repo github nhiều sao nhất hiện tại cho tôi",
+])
+def test_natural_repo_ranking_without_mcp_explains_setup(isolated_config, prompt) -> None:
+    provider = FakeModelProvider(isolated_config.model, [])
+    runner = AgentRunner(isolated_config, model_provider=provider, enable_browser=False)
+    try:
+        state = runner.run(prompt)
+    finally:
+        runner.close()
+    assert state["task_status"] == TaskStatus.FAILED.value
+    assert "mcp.github.yaml" in state["final_response"]
+    assert not provider.seen_tool_names
+
+
+def test_repo_ranking_with_only_issue_tool_does_not_search_files_or_issues(isolated_config) -> None:
+    cfg = isolated_config.model_copy(update={"mcp": _tracker_mcp_config()})
+    provider = FakeModelProvider(cfg.model, [])
+    runner = AgentRunner(cfg, model_provider=provider, enable_browser=False)
+    try:
+        state = runner.run("Tìm 3 repo GitHub nhiều sao nhất")
+    finally:
+        runner.close()
+    assert state["request_intent"] == "lookup"
+    assert state["task_status"] == TaskStatus.FAILED.value
+    assert not state["tool_results"]
+    assert not provider.seen_tool_names
+
+
+@pytest.mark.parametrize(("filtered", "items", "expected_status"), [
+    (False, [{"full_name": "demo/z"}, {"full_name": "demo/a"}, {"full_name": "demo/b"}], TaskStatus.COMPLETED),
+    (False, [], TaskStatus.FAILED),
+    (True, [], TaskStatus.FAILED),
+    (False, [{"title": "missing full_name"}], TaskStatus.FAILED),
+])
+def test_ranked_repo_search_uses_typed_pagination_and_verified_rows(
+    isolated_config, filtered, items, expected_status
+) -> None:
+    registry = build_default_registry(isolated_config)
+    calls = []
+
+    def search(name, arguments):
+        calls.append(arguments)
+        return {"content": [{"type": "text", "text": json.dumps({"items": items, "incomplete_results": False})}]}
+
+    registry.register(MCPToolAdapter.to_base_tool(
+        name="github__search_repositories", remote_name="search_repositories", description="Search GitHub repos",
+        input_schema={"properties": {"query": {"type": "string"}, "page": {"type": "integer"},
+                                     "perPage": {"type": "integer"}}, "required": ["query"]},
+        invoker=search, required_permissions=[PermissionCategory.READ_ONLY], idempotent=True,
+    ))
+    malformed_call = NormalizedToolCall(
+        call_id="wrong-pagination", name="github__search_repositories",
+        arguments={"query": "language:python sort:stars-desc perPage:3"},
+    )
+    provider = FakeModelProvider(isolated_config.model, [
+        ModelResponse(tool_calls=[malformed_call]), ModelResponse(content="Invented fallback: facebook/react"),
+    ])
+    runner = AgentRunner(isolated_config, model_provider=provider, tool_registry=registry, enable_browser=False)
+    try:
+        prompt = "tìm 3 repo nhiều sao nhất trên github cho tôi"
+        state = runner.run(prompt + (" dùng Python" if filtered else ""))
+    finally:
+        runner.close()
+    query = "language:python sort:stars-desc" if filtered else "is:public stars:>0 sort:stars-desc"
+    assert calls == [{"query": query, "page": 1, "perPage": 3}]
+    assert provider.calls == int(filtered)
+    assert state["task_status"] == expected_status.value
+    assert "facebook/react" not in state["final_response"]
+    if expected_status == TaskStatus.COMPLETED:
+        names = [item["full_name"] for item in items]
+        positions = [state["final_response"].index(name) for name in names]
+        assert positions == sorted(positions)
+    elif not items:
+        assert "0 repository" in state["final_response"]
 
 
 def test_mcp_permission_guard_requires_approval_for_external_write_and_denies_destructive(

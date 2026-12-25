@@ -46,5 +46,9 @@ servers:
           - repo
           - repository
           - repositories
-          - tìm
+          - star
+          - stars
+          - starred
+          - sao
+          - tìm repo
           - github

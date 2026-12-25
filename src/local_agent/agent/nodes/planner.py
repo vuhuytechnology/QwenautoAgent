@@ -257,9 +257,26 @@ def make_planner_node(deps: Any) -> Any:
         usage: dict[str, int] = {}
         latency_ms = 0.0
 
-        # Avoid an extra LLM call for short single-step requests or when disabled
-        should_call_llm = deps.config.agent.enable_llm_planner and (
-            len(user_input) > 80 or needs_replan or len(categories) > 1
+        # Avoid an extra LLM call when deterministic extraction already covers every active category
+        det_verifiable: list[dict[str, Any]] = []
+        if not needs_replan and plan is None:
+            det_verifiable = extract_verifiable_steps(
+                user_input,
+                categories,
+                allowed_app_aliases=aliases,
+                request_intent=request_intent,
+                contextual_targets=contextual_targets,
+            )
+            non_general_cats = {c.lower() for c in categories if c.lower() != ToolCategory.GENERAL.value}
+            det_covered_cats = {str(s.get("category", "")).lower() for s in det_verifiable}
+            if det_verifiable and non_general_cats.issubset(det_covered_cats):
+                plan = det_verifiable
+
+        should_call_llm = (
+            plan is None
+            and request_intent != "lookup"
+            and deps.config.agent.enable_llm_planner
+            and (len(user_input) > 80 or needs_replan or len(categories) > 1)
         )
         if should_call_llm and plan is None:
             planner_prompt = deps.load_prompt("planner_prompt.md")

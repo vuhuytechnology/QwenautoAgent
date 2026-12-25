@@ -45,7 +45,7 @@ def test_frontend_helpers_workspace_security_and_formatting(isolated_config, tmp
     # Tool rows formatting
     reg = build_default_registry(isolated_config)
     rows = format_tool_rows(reg)
-    assert len(rows) == 20
+    assert len(rows) == 23
     assert all({"name", "source", "category", "risk", "permissions"}.issubset(r) for r in rows)
 
     # MCP config discovery

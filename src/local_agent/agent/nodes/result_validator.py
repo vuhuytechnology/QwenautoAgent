@@ -9,8 +9,10 @@ from local_agent.agent.conditionals import (
     evaluate_step_condition,
     extract_observed_app_states,
 )
+from local_agent.agent.repository_ranking import format_repository_ranking, requested_repo_count
 from local_agent.agent.requirements import (
     format_step_status_report,
+    is_repository_star_ranking,
     mark_unsatisfied_failed,
     reconcile_plan_steps,
 )
@@ -211,6 +213,24 @@ def make_result_validator_node(deps: Any) -> Any:
                 plan = [dict(s) for s in (state.get("task_plan") or [])]
                 index = state.get("current_step", 0)
                 step = plan[index] if 0 <= index < len(plan) else {}
+                if state.get("request_intent") == "lookup" and is_repository_star_ranking(user_input):
+                    try:
+                        answer = format_repository_ranking(last_res.get("data") or {}, requested_repo_count(user_input))
+                    except ValueError as exc:
+                        failed_plan, _ = mark_plan_failure(plan, index)
+                        return {
+                            "task_plan": failed_plan,
+                            "task_status": TaskStatus.FAILED.value,
+                            "final_response": str(exc),
+                        }
+                    verified_plan, next_idx = _advance_plan(plan, last_res["tool_name"])
+                    return {
+                        "task_plan": verified_plan,
+                        "current_step": next_idx,
+                        "task_status": TaskStatus.COMPLETED.value,
+                        "final_response": answer,
+                        "messages": [{"role": "assistant", "content": answer}],
+                    }
                 if step.get("application_tool"):
                     data = last_res.get("data") or {}
                     app_tool = step["application_tool"]

@@ -129,7 +129,7 @@ QwenautoAgent/
 │   ├── observability/          # Loguru JSONL + che bí mật
 │   ├── schemas/                # Pydantic schemas & enums dùng chung
 │   ├── security/               # Default-deny policy, validators, approval tiếng Việt
-│   ├── tools/                  # 20 tool (filesystem, browser, terminal, desktop, app_installer)
+│   ├── tools/                  # 23 tool (filesystem, browser, web_research, terminal, desktop, app_installer)
 │   ├── cli.py                  # CLI: doctor, tools, run, chat, resume, eval, ui
 │   └── config.py               # Nạp & kiểm tra cấu hình YAML + .env
 ├── tests/
@@ -156,15 +156,16 @@ QwenautoAgent/
 | Persistence | SQLite (`WAL`) | Tách `checkpoints.db` và `agent_state.db` |
 | Quan sát | Loguru JSONL (`logs/agent.jsonl`) | Tắt LangSmith mặc định; không gửi dữ liệu ra ngoài |
 
-### Danh mục 20 tool nội bộ + MCP mở rộng
+### Danh mục 23 tool nội bộ + MCP mở rộng
 | Nhóm | Số lượng | Tool tiêu biểu | Quyền & Mức rủi ro |
 |---|---:|---|---|
 | **Filesystem** | 6 | `list_directory`, `read_file`, `search_files`, `get_file_info`, `create_directory`, `create_file` | `READ_ONLY` / `WORKSPACE_WRITE` (`LOW–MEDIUM`) · khóa chặt trong `workspace/` |
 | **Browser** | 8 | `browser_open`, `browser_navigate`, `browser_get_content`, `browser_get_interactive_elements`, `browser_click`, `browser_fill`, `browser_screenshot`, `browser_close` | `BROWSER_NAVIGATION` / `READ_ONLY` (`LOW–MEDIUM`) · profile riêng, chặn SSRF |
+| **Web & Research (Gói A)** | 3 | `web_search`, `wikipedia_search`, `arxiv_search` | `READ_ONLY` (`LOW`) · miễn phí, không cần API key, bọc `<untrusted_data>` |
 | **Desktop** | 3 | `check_application_status`, `open_application`, `close_application` | `READ_ONLY` (`LOW`) / `EXTERNAL_SIDE_EFFECT` (`MEDIUM–HIGH`) · allowlist + leo thang đóng UWP/tray |
 | **Official Installer** | 2 | `lookup_official_application`, `download_official_application` | `READ_ONLY` (`LOW`) / `EXTERNAL_SIDE_EFFECT` (`HIGH`) · nguồn `winget` + **bắt buộc hỏi duyệt** |
 | **Terminal** | 1 | `run_restricted_command` | `RESTRICTED_COMMAND` (`MEDIUM`) · chỉ 5 action allowlist, `shell=False` |
-| **MCP (stdio)** | Động | `<server>__<tool>` (ví dụ `github__list_issues`) | Theo cấu hình allowlist từng tool trong YAML |
+| **MCP (stdio · Gói C)** | Động | `productivity__*`, `github__*`, `notion__*`, `gcal__*` | Theo cấu hình allowlist từng tool trong YAML (không chứa token thật) |
 
 ### Điểm kỹ thuật nổi bật
 - **Context Engineering cho model 4B:** Chỉ gửi nhóm tool liên quan cho từng bước; tự động nén các JSON REST/MCP quá dài (giữ `number`, `title`, `url`, `state`, ... và loại metadata thừa như `node_id`, `*_url`), vẫn lưu nguyên bản gốc vào `ArtifactStore` để chống cắt dữ liệu và ảo giác.
@@ -220,13 +221,21 @@ Bao gồm 4 tab: **Chat** (trace từng bước, thẻ Approve/Reject tải ph�
 .\.venv\Scripts\local-agent.exe eval
 ```
 
-### Kích hoạt GitHub MCP (stdio · chỉ đọc)
+### Kích hoạt Gói C — MCP Servers (stdio)
 Không bao giờ ghi token vào file YAML — chỉ khai báo **tên biến** trong `env_vars` và đặt giá trị thật trong `.env` (đã có trong `.gitignore`) hoặc phiên PowerShell hiện tại:
-```powershell
-$env:GITHUB_PERSONAL_ACCESS_TOKEN = "<your_token>"
 
-# Xem các tool MCP được allowlist (chỉ 3 tool read-only)
-.\.venv\Scripts\local-agent.exe tools --mcp-config configs/mcp.github.yaml
+- **`configs/mcp.productivity.yaml`** *(local, không cần API key)*: SQLite Notes, Tasks & Read-Only SQL (`productivity__list_notes`, `search_notes`, `add_note`, `list_tasks`, `add_task`, `complete_task`, `query_readonly_sql`).
+- **`configs/mcp.github.yaml`** *(read-only, cần `GITHUB_PERSONAL_ACCESS_TOKEN`)*: `github__list_issues`, `get_issue`, `search_repositories`.
+- **`configs/mcp.all_local.yaml`**: gộp cả `productivity` + `github`.
+- **`configs/mcp.notion.yaml`** *(template, cần `NOTION_TOKEN`)* & **`configs/mcp.google_workspace.yaml`** *(template, cần `GOOGLE_OAUTH_CREDENTIALS`)*.
+
+```powershell
+# Xem các tool Productivity SQLite MCP (không cần token)
+.\.venv\Scripts\local-agent.exe tools --mcp-config configs/mcp.productivity.yaml
+
+# Chạy gộp Productivity + GitHub
+$env:GITHUB_PERSONAL_ACCESS_TOKEN = "<your_token>"
+.\.venv\Scripts\local-agent.exe tools --mcp-config configs/mcp.all_local.yaml
 
 # Đọc issue thật và lưu vào issues.md trong workspace
 .\.venv\Scripts\local-agent.exe run --mcp-config configs/mcp.github.yaml "Liệt kê tối đa 3 issue đang mở của repo modelcontextprotocol/python-sdk và lưu tiêu đề cùng URL vào issues.md trong workspace."

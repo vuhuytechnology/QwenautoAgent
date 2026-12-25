@@ -21,6 +21,9 @@ def make_context_manager_node(deps: Any) -> Any:
         if request_intent in {"guidance", "prohibition"}:
             categories = [ToolCategory.GENERAL]
             available_names: list[str] = []
+        elif request_intent == "lookup":
+            categories = [ToolCategory.MCP]
+            available_names = list(state.get("available_tools") or [])
         else:
             categories = []
             for c in raw_cats:

@@ -1,0 +1,43 @@
+# Google Calendar / Workspace MCP Server template (stdio transport).
+# Security rule: NEVER put real credentials or JSON contents in this file.
+# Set `GOOGLE_OAUTH_CREDENTIALS` to the path of your local OAuth credentials JSON
+# in your gitignored `.env` or shell environment before running:
+#   local-agent tools --mcp-config configs/mcp.google_workspace.yaml
+
+enabled: true
+servers:
+  - name: gcal
+    enabled: true
+    transport: stdio
+    command: npx
+    args:
+      - "-y"
+      - "@cocal/google-calendar-mcp"
+    env_vars:
+      - "GOOGLE_OAUTH_CREDENTIALS"
+    startup_timeout_seconds: 60.0
+    allowed_tools:
+      - name: list-calendars
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords: [calendar, google, list, lịch]
+      - name: list-events
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords: [calendar, event, events, schedule, lịch, sự kiện]
+      - name: search-events
+        required_permissions:
+          - READ_ONLY
+        risk_level: LOW
+        idempotent: true
+        keywords: [calendar, search, event, tìm, lịch]
+      - name: create-event
+        required_permissions:
+          - EXTERNAL_SIDE_EFFECT
+        risk_level: HIGH
+        idempotent: false
+        keywords: [calendar, create, event, meeting, schedule, tạo, lịch]

@@ -36,12 +36,16 @@ def _noop(args, ctx):
     return _DummyOut(), [], False
 
 
-def test_default_config_disables_mcp_and_keeps_default_tools(project_root) -> None:
+def test_default_config_disables_mcp_and_keeps_default_tools(
+    project_root, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LOCAL_AGENT_MCP_CONFIG", raising=False)
+    monkeypatch.delenv("LOCAL_AGENT_MCP_ENABLED", raising=False)
     cfg = load_config(project_root=project_root, load_env_file=False)
     assert cfg.mcp.enabled is False
     registry = build_default_registry(cfg)
     tools = registry.list_tools()
-    assert len(tools) == 20
+    assert len(tools) == 23
     assert all(t.source == "local" for t in tools)
     names = {t.name for t in tools}
     assert {

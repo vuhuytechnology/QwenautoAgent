@@ -281,8 +281,9 @@ def _render_chat_tab(runner: AgentRunner) -> None:
         with st.chat_message("user"):
             st.write(turn.get("user_input", ""))
         with st.chat_message("assistant"):
-            badge = STATUS_BADGE.get(str(turn.get("task_status", "")), str(turn.get("task_status", "")))
-            st.caption(f"{badge} · iters={turn.get('iteration_count', 0)} · task=`{turn.get('task_id', '')}`")
+            status_val = str(turn.get("task_status", ""))
+            if status_val and status_val != "COMPLETED":
+                st.caption(STATUS_BADGE.get(status_val, status_val))
             st.write(turn.get("final_response") or "(Chưa có phản hồi cuối — có thể đang chờ phê duyệt.)")
             _render_execution_trace(turn)
 

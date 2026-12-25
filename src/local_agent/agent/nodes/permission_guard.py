@@ -43,7 +43,9 @@ def make_permission_guard_node(deps: Any) -> Any:
             }
 
         tool = deps.tool_registry.get(tool_name)
-        if tool is None:
+        if tool is None or (
+            state.get("request_intent") == "lookup" and tool_name not in (state.get("available_tools") or [])
+        ):
             decision = PermissionDecision(
                 decision="deny",
                 category=PermissionCategory.DESTRUCTIVE_ACTION,

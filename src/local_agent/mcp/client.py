@@ -6,6 +6,7 @@ import asyncio
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,8 @@ _SAFE_BASELINE_ENV_VARS = (
     "PYTHONPATH",
     "VIRTUAL_ENV",
     "HOME",
+    "LOCAL_AGENT_STORAGE_DIR",
+    "LOCAL_AGENT_WORKSPACE_DIR",
 )
 
 
@@ -247,7 +250,10 @@ class MCPClientManager:
         if resolved_env is None and env_vars:
             resolved_env, self._missing_env_vars = _build_child_env(env_vars)
         search_path = resolved_env.get("PATH") if isinstance(resolved_env, dict) else None
-        exec_command = shutil.which(command, path=search_path) or shutil.which(command) or command
+        if command.strip() in {"python", "python3", "${PYTHON}"}:
+            exec_command = sys.executable
+        else:
+            exec_command = shutil.which(command, path=search_path) or shutil.which(command) or command
         self.server_params = StdioServerParameters(
             command=exec_command,
             args=self.args,
